@@ -25,6 +25,7 @@ env/
 # Runtime data
 tmp/
 processed_frames/
+object_storage/
 db_videos/
 new_db/
 test_queries/

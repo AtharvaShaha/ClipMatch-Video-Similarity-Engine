@@ -15,7 +15,7 @@ from typing import Any
 import config
 from services.ingestion import DiskMongoReferenceIngestor
 from services.interfaces import ObjectStorage
-from services.storage import LocalObjectStorage
+from services.storage import build_object_storage
 from services.store import MongoFeatureStore
 
 logger = logging.getLogger(__name__)
@@ -50,7 +50,7 @@ class BackgroundIngestionWorker:
     @property
     def object_storage(self) -> ObjectStorage:
         if self._object_storage is None:
-            self._object_storage = LocalObjectStorage()
+            self._object_storage = build_object_storage()
         return self._object_storage
 
     @property
@@ -101,6 +101,7 @@ class BackgroundIngestionWorker:
         )
 
         now = datetime.now(timezone.utc)
+        storage_bucket = getattr(self.object_storage, "bucket_name", "")
         video_doc: dict[str, Any] = {
             "video_id": video_id,
             "owner": owner,
@@ -108,6 +109,7 @@ class BackgroundIngestionWorker:
             "checksum": checksum,
             "sha256": checksum,
             "storage_backend": self.object_storage.backend_name,
+            "storage_bucket": storage_bucket,
             "storage_key": storage_key,
             "filename": original_filename,
             "media_type": str(media_info.get("media_type") or "video/mp4"),
@@ -127,6 +129,8 @@ class BackgroundIngestionWorker:
             "video_id": video_id,
             "owner": owner,
             "checksum": checksum,
+            "storage_backend": self.object_storage.backend_name,
+            "storage_bucket": storage_bucket,
             "storage_key": storage_key,
             "idempotency_key": idempotency_key,
             "status": "queued",

@@ -536,8 +536,18 @@ class _InMemoryCollection:
             self.docs.append(target)
         for k, v in update.get("$set", {}).items():
             target[k] = v
+        for k in update.get("$unset", {}):
+            target.pop(k, None)
         for k, v in update.get("$inc", {}).items():
             target[k] = target.get(k, 0) + v
+
+    def delete_one(self, query: dict):
+        from types import SimpleNamespace
+        for idx, d in enumerate(self.docs):
+            if self._matches(d, query):
+                del self.docs[idx]
+                return SimpleNamespace(deleted_count=1)
+        return SimpleNamespace(deleted_count=0)
 
     def delete_many(self, query: dict):
         from types import SimpleNamespace
@@ -950,7 +960,7 @@ class IngestionSafetyTests(unittest.TestCase):
 
         ingest.ensure_ingestion_indexes(fake_db)
         self.assertEqual(frames_col.create_index.call_count, 4)
-        self.assertEqual(videos_col.create_index.call_count, 3)
+        self.assertEqual(videos_col.create_index.call_count, 4)
 
 
 def _make_distinct_frame(sec_idx: int, sub_idx: int, seed_offset: int, size: int = 64) -> np.ndarray:
@@ -1372,6 +1382,342 @@ class StandaloneEngineArchitectureTests(unittest.TestCase):
         self.assertEqual(res.video_id, "Video_02")
         # Streaming queried one video_id at a time in sorted order
         self.assertEqual(queried_video_ids, ["Video_01", "Video_02"])
+
+
+class _FakeS3Client:
+    """In-memory mock of boto3 S3 client supporting put/upload/download/head/delete."""
+
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], dict] = {}
+
+    def upload_file(self, filename: str, bucket: str, key: str, ExtraArgs=None) -> None:
+        self.objects[(bucket, key)] = {
+            "Body": Path(filename).read_bytes(),
+            "ExtraArgs": dict(ExtraArgs or {}),
+        }
+
+    def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs) -> None:
+        self.objects[(Bucket, Key)] = {"Body": bytes(Body), "ExtraArgs": kwargs}
+
+    def get_object(self, Bucket: str, Key: str) -> dict:
+        import io
+
+        if (Bucket, Key) not in self.objects:
+            raise FileNotFoundError(Key)
+        return {"Body": io.BytesIO(self.objects[(Bucket, Key)]["Body"])}
+
+    def download_file(self, bucket: str, key: str, filename: str) -> None:
+        if (bucket, key) not in self.objects:
+            raise FileNotFoundError(key)
+        Path(filename).write_bytes(self.objects[(bucket, key)]["Body"])
+
+    def head_object(self, Bucket: str, Key: str) -> dict:
+        if (Bucket, Key) not in self.objects:
+            err = RuntimeError("Not Found")
+            err.response = {"Error": {"Code": "404"}}  # type: ignore[attr-defined]
+            raise err
+        return {"ContentLength": len(self.objects[(Bucket, Key)]["Body"])}
+
+    def delete_object(self, Bucket: str, Key: str) -> None:
+        self.objects.pop((Bucket, Key), None)
+
+
+class StorageRedesignTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db_dir = self.root / "videos"
+        self.frames_dir = self.root / "processed_frames"
+        self.storage_dir = self.root / "object_storage"
+        self.query_dir = self.root / "queries"
+        for d in (self.db_dir, self.frames_dir, self.storage_dir, self.query_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        fps = 32.0
+        v1_frames = [_make_distinct_frame(sec, sub, seed_offset=1) for sec in range(3) for sub in range(32)]
+        v2_frames = [_make_distinct_frame(sec, sub, seed_offset=2) for sec in range(4) for sub in range(32)]
+        self.v1_path = self.db_dir / "Video_01.avi"
+        self.v2_path = self.db_dir / "Video_02.avi"
+        _write_synthetic_video(self.v1_path, v1_frames, fps=fps)
+        _write_synthetic_video(self.v2_path, v2_frames, fps=fps)
+
+        self.pos_query = self.root / "pos_query.avi"
+        _write_synthetic_video(self.pos_query, v2_frames[32:96], fps=fps)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_s3_object_storage_lifecycle_and_temp_download(self):
+        from services.storage import S3ObjectStorage
+
+        fake_client = _FakeS3Client()
+        storage = S3ObjectStorage(
+            bucket_name="clipmatch-test-bucket",
+            prefix="prod/",
+            s3_client=fake_client,
+        )
+        self.assertEqual(storage.backend_name, "s3")
+        self.assertEqual(storage.bucket_name, "clipmatch-test-bucket")
+
+        key = "references/alice/Video_01.avi"
+        with patch("config.QUERY_UPLOAD_DIR", self.query_dir):
+            storage.put_file(key, self.v1_path, content_type="video/x-msvideo")
+            self.assertTrue(storage.exists(key))
+            self.assertIn(("clipmatch-test-bucket", "prod/references/alice/Video_01.avi"), fake_client.objects)
+
+            with storage.open_local_path(key) as downloaded:
+                self.assertTrue(downloaded.exists())
+                self.assertEqual(downloaded.read_bytes(), self.v1_path.read_bytes())
+            self.assertFalse(downloaded.exists())
+
+            storage.put_bytes("frames/Video_01/1fps/frame_00000000.png", b"png-bytes", content_type="image/png")
+            self.assertEqual(storage.get_bytes("frames/Video_01/1fps/frame_00000000.png"), b"png-bytes")
+            self.assertTrue(storage.delete(key))
+            self.assertFalse(storage.exists(key))
+
+        with self.assertRaises(ValueError):
+            storage.exists("../escape.avi")
+
+    def test_build_object_storage_selects_local_or_s3(self):
+        from services.storage import LocalObjectStorage, S3ObjectStorage, build_object_storage
+
+        with patch("config.STORAGE_BACKEND", "local"), patch("config.OBJECT_STORAGE_DIR", self.storage_dir):
+            local = build_object_storage()
+            self.assertIsInstance(local, LocalObjectStorage)
+
+        fake_boto = unittest.mock.MagicMock()
+        fake_boto.client.return_value = _FakeS3Client()
+        with (
+            patch("config.STORAGE_BACKEND", "s3"),
+            patch("config.S3_BUCKET", "my-bucket"),
+            patch.dict("sys.modules", {"boto3": fake_boto}),
+        ):
+            s3 = build_object_storage()
+            self.assertIsInstance(s3, S3ObjectStorage)
+            self.assertEqual(s3.bucket_name, "my-bucket")
+
+    def test_decode_coarse_docs_resolves_frame_key_and_legacy_windows_tail(self):
+        from services.ingestion import preprocess_uint8_frame, save_frame_png
+        from services.storage import LocalObjectStorage
+        from services.store import decode_coarse_docs
+
+        frame_img = preprocess_uint8_frame(_make_distinct_frame(0, 0, seed_offset=3))
+        disk_png = self.frames_dir / "Video_01" / "1fps" / "frame_00000000.png"
+        save_frame_png(frame_img, disk_png)
+
+        storage = LocalObjectStorage(self.storage_dir)
+        storage.put_bytes("frames/Video_99/1fps/frame_00000000.png", disk_png.read_bytes(), "image/png")
+
+        docs = [
+            {
+                "video_id": "Video_01",
+                "frame_path": r"D:\Project\Final_year_project\ClipMatch-Video-Similarity-Engine\processed_frames\Video_01\1fps\frame_00000000.png",
+                "timestamp_sec": 0.0,
+                "fps": 1,
+            },
+            {
+                "video_id": "Video_99",
+                "frame_key": "frames/Video_99/1fps/frame_00000000.png",
+                "timestamp_sec": 1.0,
+                "fps": 1,
+            },
+        ]
+        decoded = decode_coarse_docs(
+            docs,
+            object_storage=storage,
+            processed_frames_dir=self.frames_dir,
+        )
+        self.assertEqual(len(decoded), 2)
+        self.assertEqual([ts for _, ts in decoded], [0.0, 1.0])
+
+    def test_ensure_indexes_preserves_existing_live_frames_indexes(self):
+        from unittest.mock import MagicMock
+        from services.store import MongoFeatureStore
+
+        frames_col = MagicMock()
+        frames_col.index_information.return_value = {
+            "_id_": {"key": [("_id", 1)]},
+            "video_fps_timestamp_idx": {
+                "key": [("video_id", 1), ("fps", 1), ("timestamp_sec", 1)],
+            },
+            "fps_video_idx": {"key": [("fps", 1), ("video_id", 1)]},
+            "video_id_1_fps_1": {"key": [("video_id", 1), ("fps", 1)]},
+            "fps_1": {"key": [("fps", 1)]},
+        }
+        videos_col = MagicMock()
+        jobs_col = MagicMock()
+        fake_db = {"frames": frames_col, "videos": videos_col, "ingestion_jobs": jobs_col}
+
+        store = MongoFeatureStore(db=fake_db)
+        store.ensure_indexes()
+        self.assertEqual(frames_col.create_index.call_count, 0)
+        self.assertEqual(videos_col.create_index.call_count, 4)
+        self.assertEqual(jobs_col.create_index.call_count, 4)
+
+    def test_engine_pass2_keeps_opener_context_alive_for_fine_search(self):
+        from services.ingestion import DiskMongoReferenceIngestor, build_video_metadata
+        from services.matcher import ClipMatchEngine
+        from services.storage import S3ObjectStorage
+        from services.store import MongoFeatureStore
+
+        fake_client = _FakeS3Client()
+        s3_storage = S3ObjectStorage(
+            bucket_name="clipmatch-bucket",
+            prefix="",
+            s3_client=fake_client,
+        )
+        fake_db = _FakeDatabase()
+        store = MongoFeatureStore(
+            db=fake_db,
+            db_videos_dir=self.root / "empty_local_videos",
+            processed_frames_dir=self.frames_dir,
+            object_storage=s3_storage,
+        )
+
+        with patch("config.QUERY_UPLOAD_DIR", self.query_dir), patch("config.STORE_FRAME_DATA_IN_DB", False):
+            ingestor = DiskMongoReferenceIngestor(feature_store=store)
+            ingestor.ingest_video(self.v2_path, video_id="Video_02")
+            s3_storage.put_file("references/system/Video_02.avi", self.v2_path)
+            fake_db["videos"].update_one(
+                {"video_id": "Video_02"},
+                {
+                    "$set": build_video_metadata(
+                        self.v2_path,
+                        "Video_02",
+                        "abc",
+                        4,
+                        storage_backend="s3",
+                        storage_bucket="clipmatch-bucket",
+                        storage_key="references/system/Video_02.avi",
+                    )
+                },
+                upsert=True,
+            )
+
+            # Frame docs should use portable frame_key in S3 without binary frame_data or frame_path
+            for fdoc in fake_db["frames"].docs:
+                self.assertIn("frame_key", fdoc)
+                self.assertNotIn("frame_data", fdoc)
+                self.assertNotIn("frame_path", fdoc)
+
+            engine = ClipMatchEngine(feature_store=store)
+            with (
+                patch("services.matcher.NCC_COARSE_THRESHOLD", 0.65),
+                patch("services.matcher.NCC_FINE_THRESHOLD", 0.70),
+            ):
+                res = engine.match(self.pos_query, method="standard")
+
+            self.assertTrue(res.matched)
+            self.assertEqual(res.video_id, "Video_02")
+            self.assertEqual(list(self.query_dir.iterdir()), [])
+
+    def test_migrate_storage_dry_run_execute_and_rollback(self):
+        from scripts.migrate_storage import migrate_storage, rollback_storage
+        from services.ingestion import preprocess_uint8_frame, save_frame_png
+        from services.storage import LocalObjectStorage
+
+        fake_db = _FakeDatabase()
+        storage = LocalObjectStorage(self.storage_dir)
+
+        for vid, sec_count in (("Video_01", 3), ("Video_02", 4)):
+            for idx in range(sec_count):
+                frame_img = preprocess_uint8_frame(_make_distinct_frame(idx, 0, seed_offset=1))
+                png_path = self.frames_dir / vid / "1fps" / f"frame_{idx * 32:08d}.png"
+                save_frame_png(frame_img, png_path)
+                fake_db["frames"].insert_one(
+                    {
+                        "_id": f"{vid}_{idx}",
+                        "video_id": vid,
+                        "frame_path": rf"D:\OldMachine\Repo\processed_frames\{vid}\1fps\frame_{idx * 32:08d}.png",
+                        "timestamp_sec": float(idx),
+                        "fps": 1,
+                    }
+                )
+
+        # Duplicate doc to verify --dedup
+        fake_db["frames"].insert_one(
+            {
+                "_id": "Video_01_dup",
+                "video_id": "Video_01",
+                "frame_path": r"D:\OldMachine\Repo\processed_frames\Video_01\1fps\frame_00000000.png",
+                "timestamp_sec": 0.0,
+                "fps": 1,
+            }
+        )
+
+        # 1. Dry-run must make zero mutations
+        dry = migrate_storage(
+            db=fake_db,
+            object_storage=storage,
+            videos_dir=self.db_dir,
+            frames_dir=self.frames_dir,
+            execute=False,
+            dedup=True,
+            populate_frame_data=True,
+            drop_legacy_paths=True,
+        )
+        self.assertFalse(dry.execute)
+        self.assertEqual(dry.videos_uploaded, 2)
+        self.assertEqual(dry.frames_deduplicated, 1)
+        self.assertEqual(len(fake_db["videos"].docs), 0)
+        self.assertEqual(len(fake_db["frames"].docs), 8)
+        self.assertFalse(storage.exists("references/system/Video_01.avi"))
+
+        # 2. Execute migration (keeping legacy frame_path first, populating frame_key + frame_data)
+        mig1 = migrate_storage(
+            db=fake_db,
+            object_storage=storage,
+            videos_dir=self.db_dir,
+            frames_dir=self.frames_dir,
+            execute=True,
+            dedup=True,
+            populate_frame_data=True,
+            drop_legacy_paths=True,
+        )
+        self.assertEqual(mig1.videos_uploaded, 2)
+        self.assertEqual(mig1.videos_backfilled, 2)
+        self.assertEqual(mig1.frames_deduplicated, 1)
+        self.assertEqual(mig1.frames_key_backfilled, 7)
+        self.assertEqual(mig1.frames_data_populated, 7)
+        self.assertEqual(mig1.frames_legacy_path_dropped, 7)
+        self.assertEqual(len(fake_db["frames"].docs), 7)
+        self.assertTrue(storage.exists("references/system/Video_01.avi"))
+        self.assertTrue(storage.exists("references/system/Video_02.avi"))
+        for fdoc in fake_db["frames"].docs:
+            self.assertIn("frame_key", fdoc)
+            self.assertIn("frame_data", fdoc)
+            self.assertNotIn("frame_path", fdoc)
+
+        # 3. Re-running migration must be idempotent
+        mig2 = migrate_storage(
+            db=fake_db,
+            object_storage=storage,
+            videos_dir=self.db_dir,
+            frames_dir=self.frames_dir,
+            execute=True,
+        )
+        self.assertEqual(mig2.videos_uploaded, 0)
+        self.assertEqual(mig2.videos_backfilled, 0)
+        self.assertEqual(mig2.videos_skipped_existing, 2)
+        self.assertEqual(mig2.frames_key_backfilled, 0)
+
+        # 4. Rollback restores frame_path cleanly and never deletes original videos_dir / frames_dir
+        rb = rollback_storage(
+            db=fake_db,
+            object_storage=storage,
+            frames_dir=self.frames_dir,
+            execute=True,
+            delete_migrated_objects=True,
+        )
+        self.assertEqual(rb.frames_legacy_path_restored, 7)
+        self.assertEqual(rb.videos_rolled_back, 2)
+        self.assertEqual(rb.objects_deleted_on_rollback, 2)
+        self.assertEqual(len(fake_db["videos"].docs), 0)
+        self.assertFalse(storage.exists("references/system/Video_01.avi"))
+        self.assertTrue(self.v1_path.exists())
+        self.assertTrue((self.frames_dir / "Video_01" / "1fps" / "frame_00000000.png").exists())
+        for fdoc in fake_db["frames"].docs:
+            self.assertIn("frame_path", fdoc)
 
 
 if __name__ == "__main__":

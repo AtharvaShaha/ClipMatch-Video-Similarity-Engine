@@ -50,6 +50,14 @@ PROCESSED_FRAMES_DIR: Path = Path(os.getenv("PROCESSED_FRAMES_DIR", "./processed
 QUERY_UPLOAD_DIR: Path = Path(os.getenv("QUERY_UPLOAD_DIR", "./tmp/queries"))
 OBJECT_STORAGE_DIR: Path = Path(os.getenv("OBJECT_STORAGE_DIR", "./object_storage"))
 
+# ── Object Storage (local or AWS S3 / S3-compatible) ─────────────────────────
+STORAGE_BACKEND: str = os.getenv("STORAGE_BACKEND", "local").strip().lower()
+S3_BUCKET: str = os.getenv("S3_BUCKET", "").strip()
+S3_REGION: str = os.getenv("S3_REGION", "us-east-1").strip()
+S3_PREFIX: str = os.getenv("S3_PREFIX", "clipmatch").strip().strip("/")
+S3_ENDPOINT_URL: str = os.getenv("S3_ENDPOINT_URL", "").strip()
+STORE_FRAME_DATA_IN_DB: bool = _parse_bool("STORE_FRAME_DATA_IN_DB", "true")
+
 # ── NCC matching thresholds ───────────────────────────────────────────────────
 NCC_COARSE_THRESHOLD: float = float(os.getenv("NCC_COARSE_THRESHOLD", "0.75"))
 NCC_FINE_THRESHOLD: float = float(os.getenv("NCC_FINE_THRESHOLD", "0.60"))

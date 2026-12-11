@@ -47,7 +47,6 @@ from services.ingestion import (
     compute_file_sha256,
 )
 from services.jobs import BackgroundIngestionWorker, JobConflictError
-from services.storage import LocalObjectStorage
 from services.store import MongoFeatureStore, resolve_video_paths_in_dir
 
 logger = logging.getLogger(__name__)

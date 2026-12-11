@@ -56,6 +56,7 @@ class VideoRecord:
     file_size_bytes: int
     duration_sec: float
     source_fps: float
+    storage_bucket: str = ""
     frame_count: int = 0
     status: str = "queued"
     error_message: str | None = None
@@ -88,8 +89,13 @@ class ObjectStorage(Protocol):
     """Abstraction for storing original reference video binaries outside MongoDB."""
 
     backend_name: str
+    bucket_name: str
 
     def put_file(self, key: str, src_path: Path, content_type: str = "") -> str: ...
+
+    def put_bytes(self, key: str, data: bytes, content_type: str = "") -> str: ...
+
+    def get_bytes(self, key: str) -> bytes: ...
 
     def open_local_path(self, key: str) -> ContextManager[Path]: ...
 

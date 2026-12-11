@@ -21,7 +21,9 @@ Return type: ``MatchResult`` dataclass.
 
 from __future__ import annotations
 
+import inspect
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -423,6 +425,7 @@ def _evaluate_fine_candidates(
     query_duration_sec: float,
     method: str = "standard",
     coarse_scores: dict | None = None,
+    video_opener: Callable[[str], Any] | None = None,
 ) -> MatchResult:
     """Rank coarse candidates by peak score and run Pass 2 fine search."""
     query_frames_fine = extract_frames_at_fps(query_clip_path, FINE_FPS)
@@ -435,25 +438,43 @@ def _evaluate_fine_candidates(
     overall_best: tuple[float, float, str, Path, str] | None = None
     for video_id, candidate_windows in ranked_candidates:
         video_path = db_video_paths.get(video_id)
-        if not video_path:
+        if video_path:
+            ctx = nullcontext(Path(video_path))
+        elif video_opener is not None:
+            ctx = video_opener(video_id)
+        else:
             logger.warning("No video file path registered for video_id='%s'", video_id)
             continue
 
-        logger.info("Starting fine search for candidate '%s' at %d FPS...", video_id, FINE_FPS)
-        fine_result = _fine_search(
-            query_clip_path,
-            video_path,
-            candidate_windows,
-            query_duration_sec,
-            method=method,
-            query_frames_fine=query_frames_fine,
-            mirror_matching=ENABLE_MIRROR_MATCHING,
-            enable_patch_early_rejection=False,
-        )
-        if fine_result:
-            score, ts, orientation = fine_result
-            if overall_best is None or score > overall_best[0]:
-                overall_best = (score, ts, video_id, Path(video_path), orientation)
+        try:
+            with ctx as resolved_video_path:
+                logger.info(
+                    "Starting fine search for candidate '%s' at %d FPS...",
+                    video_id,
+                    FINE_FPS,
+                )
+                fine_result = _fine_search(
+                    query_clip_path,
+                    resolved_video_path,
+                    candidate_windows,
+                    query_duration_sec,
+                    method=method,
+                    query_frames_fine=query_frames_fine,
+                    mirror_matching=ENABLE_MIRROR_MATCHING,
+                    enable_patch_early_rejection=False,
+                )
+                if fine_result:
+                    score, ts, orientation = fine_result
+                    if overall_best is None or score > overall_best[0]:
+                        overall_best = (
+                            score,
+                            ts,
+                            video_id,
+                            Path(resolved_video_path),
+                            orientation,
+                        )
+        except FileNotFoundError:
+            logger.warning("No video file path registered for video_id='%s'", video_id)
 
     if overall_best:
         best_score, best_ts, best_vid, best_path, orientation = overall_best
@@ -694,6 +715,7 @@ class WindowFineMatcher:
         query_duration_sec: float,
         method: str = "standard",
         coarse_scores: dict[str, tuple[float, float]] | None = None,
+        video_opener: Callable[[str], Any] | None = None,
     ) -> MatchResult:
         return _evaluate_fine_candidates(
             query_clip_path=query_clip_path,
@@ -702,6 +724,7 @@ class WindowFineMatcher:
             query_duration_sec=query_duration_sec,
             method=method,
             coarse_scores=coarse_scores,
+            video_opener=video_opener,
         )
 
 
@@ -748,13 +771,30 @@ class ClipMatchEngine:
         if not candidates:
             return MatchResult(matched=False, coarse_scores=best_per_video)
 
+        query_duration_sec = _resolve_query_duration_sec(
+            query_clip_path, query_frames_with_ts, self.coarse_fps
+        )
+        matcher_params = inspect.signature(self.fine_matcher.match_candidates).parameters
+        supports_opener = "video_opener" in matcher_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in matcher_params.values()
+        )
+        if video_paths is None and supports_opener and hasattr(
+            self.feature_store, "open_video_for_fine_match"
+        ):
+            return self.fine_matcher.match_candidates(
+                query_clip_path=query_clip_path,
+                candidates=candidates,
+                video_paths={},
+                query_duration_sec=query_duration_sec,
+                method=method,
+                coarse_scores=best_per_video,
+                video_opener=self.feature_store.open_video_for_fine_match,
+            )
+
         resolved_paths = (
             video_paths
             if video_paths is not None
             else self.feature_store.resolve_video_paths(list(candidates.keys()))
-        )
-        query_duration_sec = _resolve_query_duration_sec(
-            query_clip_path, query_frames_with_ts, self.coarse_fps
         )
         return self.fine_matcher.match_candidates(
             query_clip_path=query_clip_path,

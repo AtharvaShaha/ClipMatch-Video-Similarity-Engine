@@ -29,7 +29,7 @@ from database import get_database
 from services.auth import Principal, authenticate_request, can_view_video
 from services.ingestion import MediaValidationError, validate_media_container
 from services.matcher import ClipMatchEngine, MatchResult
-from services.storage import LocalObjectStorage
+from services.storage import build_object_storage
 from services.store import MongoFeatureStore, resolve_video_paths_in_dir
 
 logger = logging.getLogger(__name__)
@@ -166,11 +166,14 @@ async def _filter_visible_video_ids(
 async def _fetch_db_video_paths(
     video_ids: list[str] | None = None,
 ) -> dict[str, Path]:
-    """Map ingested video_ids to object-storage paths or DB_VIDEOS_DIR fallback."""
+    """Map ingested video_ids to local paths; remote backends stream per-candidate in Pass 2."""
+    storage = build_object_storage()
+    if storage.backend_name != "local":
+        return {}
     if video_ids is None:
         db = get_database()
         video_ids = await db["frames"].distinct("video_id")
-    store = MongoFeatureStore(object_storage=LocalObjectStorage())
+    store = MongoFeatureStore(object_storage=storage)
     loop = asyncio.get_running_loop()
     try:
         return await loop.run_in_executor(None, store.resolve_video_paths, video_ids)
@@ -226,7 +229,7 @@ async def _run_matching(
     """
     loop = asyncio.get_running_loop()
     engine = ClipMatchEngine(
-        feature_store=MongoFeatureStore(object_storage=LocalObjectStorage())
+        feature_store=MongoFeatureStore(object_storage=build_object_storage())
     )
     fn = partial(
         engine.match,
@@ -234,7 +237,7 @@ async def _run_matching(
         method="standard",
         stop_on_first_hit=False,
         video_ids=video_ids,
-        video_paths=db_video_paths,
+        video_paths=db_video_paths or None,
     )
     return await loop.run_in_executor(None, fn)
 

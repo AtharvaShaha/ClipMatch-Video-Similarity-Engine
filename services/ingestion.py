@@ -17,7 +17,12 @@ import cv2
 import numpy as np
 
 import config
-from services.interfaces import DirectoryIngestResult, FeatureStore, IngestResult
+from services.interfaces import (
+    DirectoryIngestResult,
+    FeatureStore,
+    IngestResult,
+    ObjectStorage,
+)
 from services.store import MongoFeatureStore
 
 logger = logging.getLogger(__name__)
@@ -188,6 +193,7 @@ def build_video_metadata(
     owner: str = "system",
     visibility: str = "public",
     storage_backend: str = "local",
+    storage_bucket: str = "",
     storage_key: str = "",
     media_type: str = "",
     status: str = "ready",
@@ -213,6 +219,7 @@ def build_video_metadata(
         "checksum": sha256,
         "sha256": sha256,
         "storage_backend": storage_backend,
+        "storage_bucket": storage_bucket,
         "storage_key": storage_key,
         "filename": video_path.name,
         "media_type": media_type or (detect_media_container(video_path, video_path.suffix) or "video/mp4"),
@@ -233,10 +240,12 @@ def extract_and_store_video_frames(
     target_fps: int,
     save_docs_fn: Callable[[list[dict]], None],
     processed_frames_dir: Path | None = None,
+    object_storage: ObjectStorage | None = None,
+    store_frame_data: bool | None = None,
 ) -> int:
     """
     Extract frames from *video_path* at *target_fps*, save PNGs, and persist
-    frame docs via *save_docs_fn*.
+    portable frame docs (frame_key + optional frame_data) via *save_docs_fn*.
     """
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -245,6 +254,9 @@ def extract_and_store_video_frames(
 
     source_fps: float = cap.get(cv2.CAP_PROP_FPS) or 25.0
     frame_interval: int = max(1, round(source_fps / target_fps))
+    include_frame_data = (
+        config.STORE_FRAME_DATA_IN_DB if store_frame_data is None else store_frame_data
+    )
 
     frames_root = processed_frames_dir or config.PROCESSED_FRAMES_DIR
     frame_dir = frames_root / video_id / f"{target_fps}fps"
@@ -281,18 +293,27 @@ def extract_and_store_video_frames(
                     continue
                 frame_bytes = buffer.tobytes()
 
-                frame_dest = frame_dir / f"frame_{frame_index:08d}.png"
+                frame_filename = f"frame_{frame_index:08d}.png"
+                frame_dest = frame_dir / frame_filename
                 save_frame_png(processed, frame_dest)
+                frame_key = f"frames/{video_id}/{target_fps}fps/{frame_filename}"
 
-                docs.append(
-                    {
-                        "video_id": video_id,
-                        "frame_data": frame_bytes,
-                        "frame_path": str(frame_dest.resolve()),
-                        "timestamp_sec": round(timestamp_sec, 4),
-                        "fps": target_fps,
-                    }
-                )
+                doc: dict[str, Any] = {
+                    "video_id": video_id,
+                    "frame_key": frame_key,
+                    "timestamp_sec": round(timestamp_sec, 4),
+                    "fps": target_fps,
+                }
+                if include_frame_data:
+                    doc["frame_data"] = frame_bytes
+                elif object_storage is not None:
+                    object_storage.put_bytes(
+                        frame_key,
+                        frame_bytes,
+                        content_type="image/png",
+                    )
+
+                docs.append(doc)
                 saved_count += 1
 
                 if len(docs) >= 200:
@@ -308,8 +329,9 @@ def extract_and_store_video_frames(
         docs.clear()
 
     logger.info(
-        "  Inserted %d frame docs (with binary frame_data) @ %d FPS for video_id='%s'",
+        "  Inserted %d frame docs (frame_data=%s) @ %d FPS for video_id='%s'",
         saved_count,
+        include_frame_data,
         target_fps,
         video_id,
     )
@@ -345,6 +367,7 @@ class DiskMongoReferenceIngestor:
             fps,
             save_fn,
             processed_frames_dir=processed_dir,
+            object_storage=getattr(self.feature_store, "object_storage", None),
         )
         if count > 0 and hasattr(self.feature_store, "delete_trailing_frames"):
             # Clean trailing stale frames only when re-ingesting with shorter clip
