@@ -26,16 +26,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import logging
-import shutil
 import sys
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pymongo
-from pymongo.errors import OperationFailure
 
 import config
 from config import (
@@ -51,6 +47,15 @@ from config import (
     mask_mongo_uri,
     video_sort_key,
 )
+from services.ingestion import (
+    DiskMongoReferenceIngestor,
+    build_video_metadata,
+    compute_file_sha256,
+    extract_and_store_video_frames,
+    preprocess_uint8_frame,
+    save_frame_png,
+)
+from services.store import MongoFeatureStore, cleanup_processed_frames
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,108 +64,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ingest")
 
-VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".webm", ".flv"}
+VIDEO_EXTENSIONS = set(config.ALLOWED_VIDEO_EXTENSIONS)
 
-
-# ── Frame preprocessing ───────────────────────────────────────────────────────
 
 def _preprocess_frame(frame: np.ndarray) -> np.ndarray:
-    """BGR → grayscale → resize to FRAME_SIZE × FRAME_SIZE → uint8 [0, 255]."""
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return cv2.resize(gray, (FRAME_SIZE, FRAME_SIZE), interpolation=cv2.INTER_AREA)
+    """BGR -> grayscale -> resize to FRAME_SIZE x FRAME_SIZE -> uint8 [0, 255]."""
+    return preprocess_uint8_frame(frame)
 
 
 def _save_frame(frame: np.ndarray, dest: Path) -> bool:
     """Save a preprocessed uint8 grayscale frame as PNG. Returns True on success."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    ok = cv2.imwrite(str(dest), frame)
-    if not ok:
-        logger.error("Failed to write frame to '%s'", dest)
-    return ok
-
-
-def compute_file_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
-    """Compute a streaming SHA-256 digest for duplicate-content detection."""
-    digest = hashlib.sha256()
-    with file_path.open("rb") as fh:
-        while True:
-            chunk = fh.read(chunk_size)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def cleanup_processed_frames(
-    video_id: str,
-    processed_frames_dir: Path | None = None,
-) -> None:
-    """Remove cached processed PNGs for *video_id* within PROCESSED_FRAMES_DIR."""
-    frames_root = (processed_frames_dir or config.PROCESSED_FRAMES_DIR).resolve()
-    target_dir = (frames_root / video_id).resolve()
-    if target_dir.is_relative_to(frames_root) and target_dir != frames_root and target_dir.exists():
-        shutil.rmtree(target_dir, ignore_errors=True)
+    return save_frame_png(frame, dest)
 
 
 def ensure_ingestion_indexes(db: pymongo.database.Database) -> None:
     """Create required indexes on 'frames' and 'videos' collections safely."""
-    frames_col = db["frames"]
-    frames_col.create_index([("video_id", pymongo.ASCENDING), ("fps", pymongo.ASCENDING)])
-    frames_col.create_index([("fps", pymongo.ASCENDING)])
-    try:
-        frames_col.create_index(
-            [
-                ("video_id", pymongo.ASCENDING),
-                ("fps", pymongo.ASCENDING),
-                ("timestamp_sec", pymongo.ASCENDING),
-            ],
-            unique=True,
-        )
-    except OperationFailure as exc:
-        logger.warning(
-            "Could not enforce unique (video_id, fps, timestamp_sec) index on 'frames' (%s); "
-            "keeping existing index.",
-            exc,
-        )
-        frames_col.create_index(
-            [
-                ("video_id", pymongo.ASCENDING),
-                ("fps", pymongo.ASCENDING),
-                ("timestamp_sec", pymongo.ASCENDING),
-            ]
-        )
-
-    videos_col = db["videos"]
-    videos_col.create_index([("video_id", pymongo.ASCENDING)], unique=True)
-    videos_col.create_index([("sha256", pymongo.ASCENDING)], unique=True)
-
-
-def build_video_metadata(
-    video_path: Path,
-    video_id: str,
-    sha256: str,
-    frame_count: int,
-) -> dict:
-    """Build lightweight metadata doc for the 'videos' collection (no video bytes)."""
-    cap = cv2.VideoCapture(str(video_path))
-    source_fps = 0.0
-    total_frames = 0
-    if cap.isOpened():
-        try:
-            source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        finally:
-            cap.release()
-    duration_sec = total_frames / source_fps if source_fps > 0 and total_frames > 0 else 0.0
-    return {
-        "video_id": video_id,
-        "sha256": sha256,
-        "filename": video_path.name,
-        "file_size_bytes": video_path.stat().st_size,
-        "duration_sec": round(duration_sec, 2),
-        "source_fps": round(source_fps, 2),
-        "frame_count": frame_count,
-    }
+    MongoFeatureStore(db=db).ensure_indexes()
 
 
 def upsert_video_metadata(
@@ -175,101 +94,21 @@ def upsert_video_metadata(
     )
 
 
-# ── Per-video ingestion ───────────────────────────────────────────────────────
-
 def _ingest_video(
     video_path: Path,
     video_id: str,
     target_fps: int,
     collection: pymongo.collection.Collection,
 ) -> int:
-    """
-    Extract frames from *video_path* at *target_fps*, save PNGs, and insert
-    metadata documents into *collection*.
-
-    Returns the number of frames successfully ingested.
-    """
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        logger.error("Cannot open video: %s", video_path)
-        return 0
-
-    source_fps: float = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    frame_interval: int = max(1, round(source_fps / target_fps))
-
-    frame_dir = config.PROCESSED_FRAMES_DIR / video_id / f"{target_fps}fps"
-    frame_dir.mkdir(parents=True, exist_ok=True)
-
-    docs: list[dict] = []
-    frame_index = 0
-    saved_count = 0
-
-    logger.info(
-        "  Extracting @ %d FPS (source %.1f FPS, interval=%d) from '%s'",
-        target_fps,
-        source_fps,
-        frame_interval,
-        video_path.name,
+    """Extract frames from *video_path* at *target_fps* and insert docs into *collection*."""
+    return extract_and_store_video_frames(
+        video_path=video_path,
+        video_id=video_id,
+        target_fps=target_fps,
+        save_docs_fn=lambda docs: collection.insert_many(docs, ordered=False),
+        processed_frames_dir=config.PROCESSED_FRAMES_DIR,
     )
 
-    try:
-        while True:
-            ret, raw = cap.read()
-            if not ret:
-                break
-
-            if frame_index % frame_interval == 0:
-                timestamp_sec = frame_index / source_fps
-                processed = _preprocess_frame(raw)
-
-                # Encode preprocessed frame to PNG binary in memory for MongoDB
-                success, buffer = cv2.imencode(".png", processed)
-                if not success:
-                    logger.error("Failed to encode frame at %.2fs to PNG", timestamp_sec)
-                    frame_index += 1
-                    continue
-                frame_bytes = buffer.tobytes()
-
-                frame_filename = f"frame_{frame_index:08d}.png"
-                frame_dest = frame_dir / frame_filename
-
-                # Also save to disk for file-based fallback
-                _save_frame(processed, frame_dest)
-
-                docs.append(
-                    {
-                        "video_id": video_id,
-                        "frame_data": frame_bytes,
-                        "frame_path": str(frame_dest.resolve()),
-                        "timestamp_sec": round(timestamp_sec, 4),
-                        "fps": target_fps,
-                    }
-                )
-                saved_count += 1
-
-                if len(docs) >= 200:
-                    collection.insert_many(docs, ordered=False)
-                    docs.clear()
-
-            frame_index += 1
-    finally:
-        cap.release()
-
-    if docs:
-        collection.insert_many(docs, ordered=False)
-        docs.clear()
-
-    logger.info(
-        "  Inserted %d frame docs (with binary frame_data) @ %d FPS for video_id='%s'",
-        saved_count,
-        target_fps,
-        video_id,
-    )
-
-    return saved_count
-
-
-# ── Main ingestion flow ───────────────────────────────────────────────────────
 
 def ingest(videos_dir: Path, force: bool = False) -> None:
     """
@@ -281,83 +120,30 @@ def ingest(videos_dir: Path, force: bool = False) -> None:
     """
     ensure_directories()
 
-    # ── MongoDB setup ─────────────────────────────────────────────────────────
     client = pymongo.MongoClient(MONGO_URI)
     db = client[MONGO_DB_NAME]
     frames_col = db["frames"]
-    videos_col = db["videos"]
+    store = MongoFeatureStore(
+        db=db,
+        db_videos_dir=videos_dir,
+        processed_frames_dir=config.PROCESSED_FRAMES_DIR,
+    )
+    ingestor = DiskMongoReferenceIngestor(
+        feature_store=store,
+        frame_extractor_fn=lambda path, vid, fps: _ingest_video(path, vid, fps, frames_col),
+        metadata_builder=build_video_metadata,
+    )
 
-    ensure_ingestion_indexes(db)
-    logger.info("MongoDB indexes ensured on 'frames' and 'videos' collections.")
-
-    # ── Discover videos ───────────────────────────────────────────────────────
-    video_files = [
-        p for p in videos_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
-    ]
-
-    if not video_files:
-        logger.warning("No video files found in '%s'. Nothing to ingest.", videos_dir)
+    try:
+        result = ingestor.ingest_directory(videos_dir, force=force)
+        logger.info(
+            "Ingestion complete. Indexed=%d, Skipped=%d, Failed=%d.",
+            len(result.indexed),
+            len(result.skipped),
+            len(result.failed),
+        )
+    finally:
         client.close()
-        return
-
-    logger.info("Found %d video(s) in '%s'.", len(video_files), videos_dir)
-
-    total_frames = 0
-
-    for video_path in sorted(video_files, key=video_sort_key):
-        video_id = video_path.stem  # e.g. "vid_042" from "vid_042.mp4"
-
-        # ── Skip if already ingested (unless --force) ─────────────────────────
-        if not force:
-            existing = frames_col.count_documents({"video_id": video_id})
-            if existing > 0:
-                logger.info(
-                    "Skipping '%s' (video_id='%s', %d docs exist). Use --force to re-ingest.",
-                    video_path.name,
-                    video_id,
-                    existing,
-                )
-                continue
-        else:
-            # Remove stale documents and cached PNGs for this video
-            deleted = frames_col.delete_many({"video_id": video_id}).deleted_count
-            videos_col.delete_many({"video_id": video_id})
-            cleanup_processed_frames(video_id)
-            if deleted:
-                logger.info(
-                    "  Removed %d stale docs and cached frames for video_id='%s'.",
-                    deleted,
-                    video_id,
-                )
-
-        file_hash = compute_file_sha256(video_path)
-        duplicate = videos_col.find_one({"sha256": file_hash, "video_id": {"$ne": video_id}})
-        if duplicate:
-            logger.warning(
-                "Skipping '%s' (video_id='%s'): duplicate content matches '%s'.",
-                video_path.name,
-                video_id,
-                duplicate.get("video_id"),
-            )
-            continue
-
-        logger.info("Ingesting '%s' (video_id='%s') …", video_path.name, video_id)
-
-        extraction_rates = (COARSE_FPS, FINE_FPS) if STORE_FINE_FRAMES else (COARSE_FPS,)
-        coarse_count = 0
-        for fps in extraction_rates:
-            n = _ingest_video(video_path, video_id, fps, frames_col)
-            if fps == COARSE_FPS:
-                coarse_count = n
-            total_frames += n
-
-        if coarse_count > 0:
-            metadata = build_video_metadata(video_path, video_id, file_hash, coarse_count)
-            upsert_video_metadata(videos_col, metadata)
-
-    logger.info("Ingestion complete. Total frames stored: %d.", total_frames)
-    client.close()
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

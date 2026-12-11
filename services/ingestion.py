@@ -1,0 +1,301 @@
+"""
+services/ingestion.py — Reference video ingestion service (no FastAPI dependencies).
+
+Implements ``ReferenceIngestor`` over a ``FeatureStore`` while keeping original
+reference video files on local disk (never inside MongoDB or Python packages).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+
+import config
+from services.interfaces import DirectoryIngestResult, FeatureStore, IngestResult
+from services.store import MongoFeatureStore, cleanup_processed_frames
+
+logger = logging.getLogger(__name__)
+
+
+def compute_file_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute a streaming SHA-256 digest for duplicate-content detection."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def preprocess_uint8_frame(frame: np.ndarray) -> np.ndarray:
+    """BGR -> grayscale -> resize to FRAME_SIZE x FRAME_SIZE -> uint8 [0, 255]."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(
+        gray, (config.FRAME_SIZE, config.FRAME_SIZE), interpolation=cv2.INTER_AREA
+    )
+
+
+def save_frame_png(frame: np.ndarray, dest: Path) -> bool:
+    """Save a preprocessed uint8 grayscale frame as PNG."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ok = cv2.imwrite(str(dest), frame)
+    if not ok:
+        logger.error("Failed to write frame to '%s'", dest)
+    return ok
+
+
+def build_video_metadata(
+    video_path: Path,
+    video_id: str,
+    sha256: str,
+    frame_count: int,
+) -> dict:
+    """Build lightweight metadata doc for the 'videos' collection (no video bytes)."""
+    cap = cv2.VideoCapture(str(video_path))
+    source_fps = 0.0
+    total_frames = 0
+    if cap.isOpened():
+        try:
+            source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        finally:
+            cap.release()
+    duration_sec = (
+        total_frames / source_fps if source_fps > 0 and total_frames > 0 else 0.0
+    )
+    return {
+        "video_id": video_id,
+        "sha256": sha256,
+        "filename": video_path.name,
+        "file_size_bytes": video_path.stat().st_size,
+        "duration_sec": round(duration_sec, 2),
+        "source_fps": round(source_fps, 2),
+        "frame_count": frame_count,
+    }
+
+
+def extract_and_store_video_frames(
+    video_path: Path,
+    video_id: str,
+    target_fps: int,
+    save_docs_fn: Callable[[list[dict]], None],
+    processed_frames_dir: Path | None = None,
+) -> int:
+    """
+    Extract frames from *video_path* at *target_fps*, save PNGs, and persist
+    frame docs via *save_docs_fn*.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        logger.error("Cannot open video: %s", video_path)
+        return 0
+
+    source_fps: float = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    frame_interval: int = max(1, round(source_fps / target_fps))
+
+    frames_root = processed_frames_dir or config.PROCESSED_FRAMES_DIR
+    frame_dir = frames_root / video_id / f"{target_fps}fps"
+    frame_dir.mkdir(parents=True, exist_ok=True)
+
+    docs: list[dict] = []
+    frame_index = 0
+    saved_count = 0
+
+    logger.info(
+        "  Extracting @ %d FPS (source %.1f FPS, interval=%d) from '%s'",
+        target_fps,
+        source_fps,
+        frame_interval,
+        video_path.name,
+    )
+
+    try:
+        while True:
+            ret, raw = cap.read()
+            if not ret:
+                break
+
+            if frame_index % frame_interval == 0:
+                timestamp_sec = frame_index / source_fps
+                processed = preprocess_uint8_frame(raw)
+
+                success, buffer = cv2.imencode(".png", processed)
+                if not success:
+                    logger.error(
+                        "Failed to encode frame at %.2fs to PNG", timestamp_sec
+                    )
+                    frame_index += 1
+                    continue
+                frame_bytes = buffer.tobytes()
+
+                frame_dest = frame_dir / f"frame_{frame_index:08d}.png"
+                save_frame_png(processed, frame_dest)
+
+                docs.append(
+                    {
+                        "video_id": video_id,
+                        "frame_data": frame_bytes,
+                        "frame_path": str(frame_dest.resolve()),
+                        "timestamp_sec": round(timestamp_sec, 4),
+                        "fps": target_fps,
+                    }
+                )
+                saved_count += 1
+
+                if len(docs) >= 200:
+                    save_docs_fn(docs)
+                    docs.clear()
+
+            frame_index += 1
+    finally:
+        cap.release()
+
+    if docs:
+        save_docs_fn(docs)
+        docs.clear()
+
+    logger.info(
+        "  Inserted %d frame docs (with binary frame_data) @ %d FPS for video_id='%s'",
+        saved_count,
+        target_fps,
+        video_id,
+    )
+    return saved_count
+
+
+class DiskMongoReferenceIngestor:
+    """ReferenceIngestor coordinating OpenCV extraction and FeatureStore persistence."""
+
+    def __init__(
+        self,
+        feature_store: FeatureStore | None = None,
+        frame_extractor_fn: Callable[[Path, str, int], int] | None = None,
+        metadata_builder: Callable[[Path, str, str, int], dict] | None = None,
+    ) -> None:
+        self.feature_store: FeatureStore = feature_store or MongoFeatureStore()
+        self._frame_extractor_fn = frame_extractor_fn
+        self._metadata_builder = metadata_builder or build_video_metadata
+
+    def _extract_rate(self, video_path: Path, video_id: str, fps: int) -> int:
+        if self._frame_extractor_fn is not None:
+            return self._frame_extractor_fn(video_path, video_id, fps)
+        processed_dir = getattr(self.feature_store, "processed_frames_dir", None)
+        return extract_and_store_video_frames(
+            video_path,
+            video_id,
+            fps,
+            self.feature_store.save_frame_docs,
+            processed_frames_dir=processed_dir,
+        )
+
+    def ingest_video(
+        self,
+        video_path: Path,
+        video_id: str | None = None,
+        force: bool = False,
+        file_hash: str | None = None,
+    ) -> IngestResult:
+        resolved_id = video_id or video_path.stem
+        self.feature_store.ensure_indexes()
+
+        if not force:
+            if self.feature_store.has_video_frames(resolved_id):
+                return IngestResult(
+                    video_id=resolved_id,
+                    filename=video_path.name,
+                    skipped=True,
+                    reason="already_indexed",
+                )
+        else:
+            deleted = self.feature_store.delete_video(resolved_id)
+            if deleted.get("deleted_frames", 0):
+                logger.info(
+                    "  Removed %d stale docs and cached frames for video_id='%s'.",
+                    deleted["deleted_frames"],
+                    resolved_id,
+                )
+
+        sha256 = file_hash or compute_file_sha256(video_path)
+        duplicate = self.feature_store.find_duplicate_by_sha256(
+            sha256, exclude_video_id=resolved_id
+        )
+        if duplicate:
+            dup_id = duplicate.get("video_id", "unknown")
+            logger.warning(
+                "Skipping '%s' (video_id='%s'): duplicate content matches '%s'.",
+                video_path.name,
+                resolved_id,
+                dup_id,
+            )
+            return IngestResult(
+                video_id=resolved_id,
+                filename=video_path.name,
+                skipped=True,
+                reason=f"duplicate_of:{dup_id}",
+            )
+
+        logger.info("Ingesting '%s' (video_id='%s') …", video_path.name, resolved_id)
+        rates = (
+            (config.COARSE_FPS, config.FINE_FPS)
+            if config.STORE_FINE_FRAMES
+            else (config.COARSE_FPS,)
+        )
+        coarse_count = 0
+        for fps in rates:
+            count = self._extract_rate(video_path, resolved_id, fps)
+            if fps == config.COARSE_FPS:
+                coarse_count = count
+
+        if coarse_count > 0:
+            metadata = self._metadata_builder(video_path, resolved_id, sha256, coarse_count)
+            self.feature_store.upsert_video_metadata(metadata)
+
+        return IngestResult(
+            video_id=resolved_id,
+            filename=video_path.name,
+            frames_indexed=coarse_count,
+        )
+
+    def ingest_directory(
+        self,
+        videos_dir: Path,
+        force: bool = False,
+    ) -> DirectoryIngestResult:
+        config.ensure_directories()
+        self.feature_store.ensure_indexes()
+
+        summary = DirectoryIngestResult()
+        if not videos_dir.exists():
+            return summary
+
+        video_files = [
+            p
+            for p in sorted(videos_dir.iterdir(), key=config.video_sort_key)
+            if p.is_file() and p.suffix.lower() in config.ALLOWED_VIDEO_EXTENSIONS
+        ]
+        if not video_files:
+            logger.warning("No video files found in '%s'. Nothing to ingest.", videos_dir)
+            return summary
+
+        logger.info("Found %d video(s) in '%s'.", len(video_files), videos_dir)
+        for video_path in video_files:
+            try:
+                res = self.ingest_video(video_path, force=force)
+                if res.skipped:
+                    summary.skipped.append(res.video_id)
+                elif res.frames_indexed > 0:
+                    summary.indexed.append(res.video_id)
+                else:
+                    summary.failed.append(res.video_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Failed indexing '%s': %s", video_path.name, exc)
+                summary.failed.append(video_path.stem)
+
+        return summary

@@ -23,13 +23,13 @@ from functools import partial
 from pathlib import Path
 
 import cv2
-import pymongo
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 import config
-from database import get_database, get_sync_database
-from services.matcher import MatchResult, match_query_clip_per_video
+from database import get_database
+from services.matcher import ClipMatchEngine, MatchResult
+from services.store import MongoFeatureStore, resolve_video_paths_in_dir
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -187,50 +187,14 @@ async def _fetch_coarse_video_ids() -> list[str]:
     return await db["frames"].distinct("video_id", {"fps": config.COARSE_FPS})
 
 
-def _fetch_video_coarse_docs_sync(video_id: str) -> list[dict]:
-    """Sync (executor thread): fetch coarse frame docs for one video_id."""
-    db = get_sync_database()
-    cursor = db["frames"].find(
-        {"video_id": video_id, "fps": config.COARSE_FPS},
-        {
-            "_id": 0,
-            "video_id": 1,
-            "frame_data": 1,
-            "frame_path": 1,
-            "timestamp_sec": 1,
-            "fps": 1,
-        },
-    ).sort("timestamp_sec", pymongo.ASCENDING)
-    return list(cursor)
-
-
 async def _fetch_db_video_paths(
     video_ids: list[str] | None = None,
 ) -> dict[str, Path]:
-    """
-    Map ingested video_ids to their expected file paths under DB_VIDEOS_DIR.
-
-    Convention: video files are stored as ``<DB_VIDEOS_DIR>/<video_id>.<ext>``.
-    We probe allowed video extensions to find the actual file.
-    """
+    """Map ingested video_ids to their expected file paths under DB_VIDEOS_DIR."""
     if video_ids is None:
         db = get_database()
         video_ids = await db["frames"].distinct("video_id")
-
-    mapping: dict[str, Path] = {}
-
-    for vid in video_ids:
-        for ext in config.ALLOWED_VIDEO_EXTENSIONS:
-            candidate = config.DB_VIDEOS_DIR / f"{vid}{ext}"
-            if candidate.exists():
-                mapping[vid] = candidate
-                break
-        else:
-            logger.warning(
-                "No video file found for video_id='%s' in '%s'", vid, config.DB_VIDEOS_DIR
-            )
-
-    return mapping
+    return resolve_video_paths_in_dir(video_ids, config.DB_VIDEOS_DIR)
 
 
 def _cleanup(path: Path) -> None:
@@ -276,16 +240,18 @@ async def _run_matching(
     db_video_paths: dict[str, Path],
 ) -> MatchResult:
     """
-    Run the synchronous per-video matcher in the default thread-pool executor
+    Run the standalone ClipMatchEngine in the default thread-pool executor
     so it does not block the asyncio event loop.
     """
     loop = asyncio.get_running_loop()
+    engine = ClipMatchEngine(feature_store=MongoFeatureStore())
     fn = partial(
-        match_query_clip_per_video,
+        engine.match,
         query_path,
-        video_ids,
-        _fetch_video_coarse_docs_sync,
-        db_video_paths,
+        method="standard",
+        stop_on_first_hit=False,
+        video_ids=video_ids,
+        video_paths=db_video_paths,
     )
     return await loop.run_in_executor(None, fn)
 

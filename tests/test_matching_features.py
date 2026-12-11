@@ -790,10 +790,13 @@ class BaselineValidationTests(unittest.TestCase):
         dup_path = self.db_dir / "Video_02_dup.mp4"
         dup_path.write_bytes(self.vid_b_path.read_bytes())
 
+        vid_b_hash = ingest.compute_file_sha256(self.vid_b_path)
         idx_frames = MagicMock()
-        idx_frames.distinct.return_value = ["Video_01"]
+        idx_frames.count_documents.side_effect = lambda q: 1 if q.get("video_id") == "Video_01" else 0
         idx_videos = MagicMock()
-        idx_videos.distinct.return_value = [ingest.compute_file_sha256(self.vid_b_path)]
+        idx_videos.find_one.side_effect = (
+            lambda q: {"video_id": "Video_02"} if q.get("sha256") == vid_b_hash else None
+        )
         idx_db = {"frames": idx_frames, "videos": idx_videos}
 
         with (
@@ -801,7 +804,7 @@ class BaselineValidationTests(unittest.TestCase):
             patch.object(config, "PROCESSED_FRAMES_DIR", self.root / "processed"),
             patch.object(config, "QUERY_UPLOAD_DIR", self.root / "uploads"),
             patch("routers.references.get_sync_database", return_value=idx_db),
-            patch("routers.references._ingest_single_video_sync", return_value=4) as single_sync,
+            patch("services.ingestion.extract_and_store_video_frames") as extract_mock,
         ):
             summary = _index_directory_sync()
 
@@ -809,7 +812,7 @@ class BaselineValidationTests(unittest.TestCase):
         self.assertEqual(summary["indexed"], [])
         self.assertEqual(summary["skipped"], ["Video_01", "Video_02", "Video_02_dup"])
         self.assertEqual(summary["failed"], [])
-        single_sync.assert_not_called()
+        extract_mock.assert_not_called()
 
     def test_invalid_inputs_api_and_ncc_edge_cases(self):
         from services.ncc import patch_pass_ratio
@@ -927,6 +930,176 @@ class BaselineValidationTests(unittest.TestCase):
         parsed_json = json.loads(summary_json.read_text(encoding="utf-8"))
         self.assertGreater(parsed_json["max_peak_rss_mb"], 0.0)
         self.assertGreater(parsed_json["max_peak_traced_mb"], 0.0)
+
+
+class StandaloneEngineArchitectureTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.db_dir = self.root / "db_videos"
+        self.frames_dir = self.root / "processed_frames"
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+
+        self.fps = 32
+        self.vid_a_frames = [
+            _make_distinct_frame(sec, sub, seed_offset=0)
+            for sec in range(4)
+            for sub in range(self.fps)
+        ]
+        self.vid_b_frames = [
+            _make_distinct_frame(sec, sub, seed_offset=1)
+            for sec in range(4)
+            for sub in range(self.fps)
+        ]
+        self.pos_frames = self.vid_b_frames[self.fps : 3 * self.fps]
+        self.neg_frames = [
+            _make_distinct_frame(sec, sub, seed_offset=2)
+            for sec in range(2)
+            for sub in range(self.fps)
+        ]
+
+        _write_synthetic_video(self.db_dir / "Video_01.mp4", self.vid_a_frames, fps=float(self.fps))
+        _write_synthetic_video(self.db_dir / "Video_02.mp4", self.vid_b_frames, fps=float(self.fps))
+        self.pos_query = self.root / "pos_query.mp4"
+        self.neg_query = self.root / "neg_query.mp4"
+        _write_synthetic_video(self.pos_query, self.pos_frames, fps=float(self.fps))
+        _write_synthetic_video(self.neg_query, self.neg_frames, fps=float(self.fps))
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_protocol_compliance_and_standalone_engine_without_fastapi(self):
+        from services.ingestion import DiskMongoReferenceIngestor
+        from services.interfaces import (
+            CandidateRetriever,
+            FeatureStore,
+            FineMatcher,
+            ReferenceIngestor,
+        )
+        from services.matcher import (
+            ClipMatchEngine,
+            StreamingCandidateRetriever,
+            WindowFineMatcher,
+        )
+        from services.store import LocalFeatureStore, MongoFeatureStore
+
+        local_store = LocalFeatureStore(db_videos_dir=self.db_dir)
+        mongo_store = MongoFeatureStore(db={}, db_videos_dir=self.db_dir, processed_frames_dir=self.frames_dir)
+        retriever = StreamingCandidateRetriever(local_store)
+        fine_matcher = WindowFineMatcher()
+        ingestor = DiskMongoReferenceIngestor(feature_store=mongo_store)
+
+        self.assertIsInstance(local_store, FeatureStore)
+        self.assertIsInstance(mongo_store, FeatureStore)
+        self.assertIsInstance(retriever, CandidateRetriever)
+        self.assertIsInstance(fine_matcher, FineMatcher)
+        self.assertIsInstance(ingestor, ReferenceIngestor)
+
+        engine = ClipMatchEngine(feature_store=local_store)
+        with (
+            patch("services.matcher.NCC_COARSE_THRESHOLD", 0.65),
+            patch("services.matcher.NCC_FINE_THRESHOLD", 0.70),
+        ):
+            pos_res = engine.match(self.pos_query, method="standard", stop_on_first_hit=False)
+            neg_res = engine.match(self.neg_query, method="standard", stop_on_first_hit=False)
+
+        self.assertTrue(pos_res.matched)
+        self.assertEqual(pos_res.video_id, "Video_02")
+        self.assertLessEqual(abs(pos_res.start_timestamp_sec - 1.0), 0.25)
+        self.assertFalse(neg_res.matched)
+
+    def test_mongo_feature_store_streams_one_video_and_ingests_standalone(self):
+        from services.ingestion import DiskMongoReferenceIngestor
+        from services.matcher import ClipMatchEngine
+        from services.store import MongoFeatureStore
+
+        stored_frames: list[dict] = []
+        stored_videos: dict[str, dict] = {}
+        queried_video_ids: list[str] = []
+
+        class FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def sort(self, key, direction):
+                self._rows = sorted(self._rows, key=lambda r: r[key])
+                return self
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        class FakeFramesCol:
+            def create_index(self, *args, **kwargs):
+                return None
+
+            def insert_many(self, docs, ordered=False):
+                stored_frames.extend(docs)
+
+            def count_documents(self, query):
+                vid = query.get("video_id")
+                return sum(1 for d in stored_frames if d["video_id"] == vid)
+
+            def distinct(self, field, filt=None):
+                fps = (filt or {}).get("fps")
+                return list({d[field] for d in stored_frames if fps is None or d["fps"] == fps})
+
+            def find(self, query, projection=None):
+                vid = query["video_id"]
+                fps = query["fps"]
+                queried_video_ids.append(vid)
+                return FakeCursor([d for d in stored_frames if d["video_id"] == vid and d["fps"] == fps])
+
+            def delete_many(self, query):
+                from types import SimpleNamespace
+                vid = query["video_id"]
+                before = len(stored_frames)
+                stored_frames[:] = [d for d in stored_frames if d["video_id"] != vid]
+                return SimpleNamespace(deleted_count=before - len(stored_frames))
+
+        class FakeVideosCol:
+            def create_index(self, *args, **kwargs):
+                return None
+
+            def find_one(self, query):
+                sha = query.get("sha256")
+                excluded = (query.get("video_id") or {}).get("$ne")
+                for vid, doc in stored_videos.items():
+                    if doc["sha256"] == sha and vid != excluded:
+                        return doc
+                return None
+
+            def update_one(self, filt, update, upsert=False):
+                stored_videos[filt["video_id"]] = update["$set"]
+
+            def delete_many(self, query):
+                from types import SimpleNamespace
+                removed = 1 if stored_videos.pop(query["video_id"], None) else 0
+                return SimpleNamespace(deleted_count=removed)
+
+        fake_db = {"frames": FakeFramesCol(), "videos": FakeVideosCol()}
+        store = MongoFeatureStore(
+            db=fake_db,
+            db_videos_dir=self.db_dir,
+            processed_frames_dir=self.frames_dir,
+        )
+        ingestor = DiskMongoReferenceIngestor(feature_store=store)
+        dir_summary = ingestor.ingest_directory(self.db_dir, force=False)
+
+        self.assertEqual(dir_summary.indexed, ["Video_01", "Video_02"])
+        self.assertEqual(len(stored_videos), 2)
+
+        engine = ClipMatchEngine(feature_store=store)
+        with (
+            patch("services.matcher.NCC_COARSE_THRESHOLD", 0.65),
+            patch("services.matcher.NCC_FINE_THRESHOLD", 0.70),
+        ):
+            res = engine.match(self.pos_query, method="standard")
+
+        self.assertTrue(res.matched)
+        self.assertEqual(res.video_id, "Video_02")
+        # Streaming queried one video_id at a time in sorted order
+        self.assertEqual(queried_video_ids, ["Video_01", "Video_02"])
 
 
 if __name__ == "__main__":

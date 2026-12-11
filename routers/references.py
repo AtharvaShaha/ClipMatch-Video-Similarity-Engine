@@ -20,7 +20,6 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 import config
-import ingest
 from database import get_database, get_sync_database
 from routers.match import (
     _cleanup,
@@ -28,6 +27,12 @@ from routers.match import (
     _validate_upload_metadata,
     _validate_video_file,
     verify_api_key,
+)
+from services.ingestion import DiskMongoReferenceIngestor, compute_file_sha256
+from services.store import (
+    MongoFeatureStore,
+    cleanup_processed_frames,
+    resolve_video_paths_in_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,11 +78,7 @@ def _format_duration(seconds: float) -> str:
 def _find_video_file(video_id: str) -> Path | None:
     if not config.DB_VIDEOS_DIR.exists():
         return None
-    for ext in config.ALLOWED_VIDEO_EXTENSIONS:
-        candidate = config.DB_VIDEOS_DIR / f"{video_id}{ext}"
-        if candidate.is_file():
-            return candidate
-    return None
+    return resolve_video_paths_in_dir([video_id], config.DB_VIDEOS_DIR).get(video_id)
 
 
 def _probe_video_metadata(video_path: Path) -> tuple[str, float]:
@@ -154,84 +155,23 @@ def _ingest_single_video_sync(
     video_id: str,
     file_hash: str | None = None,
 ) -> int:
-    """Synchronously extract frames and insert metadata docs into MongoDB."""
-    db = get_sync_database()
-    ingest.ensure_ingestion_indexes(db)
-    frames_col = db["frames"]
-    videos_col = db["videos"]
-
-    rates = (
-        (config.COARSE_FPS, config.FINE_FPS)
-        if config.STORE_FINE_FRAMES
-        else (config.COARSE_FPS,)
-    )
-    inserted = 0
-    for fps in rates:
-        count = ingest._ingest_video(video_path, video_id, fps, frames_col)
-        if fps == config.COARSE_FPS:
-            inserted = count
-
-    if inserted > 0:
-        sha256 = file_hash or ingest.compute_file_sha256(video_path)
-        metadata = ingest.build_video_metadata(video_path, video_id, sha256, inserted)
-        ingest.upsert_video_metadata(videos_col, metadata)
-    return inserted
+    """Delegate single-video ingestion to DiskMongoReferenceIngestor."""
+    store = MongoFeatureStore(db=get_sync_database())
+    ingestor = DiskMongoReferenceIngestor(feature_store=store)
+    result = ingestor.ingest_video(video_path, video_id=video_id, file_hash=file_hash)
+    return result.frames_indexed
 
 
 def _index_directory_sync() -> dict:
-    """Ingest any unindexed videos in DB_VIDEOS_DIR synchronously."""
-    config.ensure_directories()
-    if not config.DB_VIDEOS_DIR.exists():
-        return {"success": True, "indexed": [], "skipped": [], "failed": []}
-
-    db = get_sync_database()
-    ingest.ensure_ingestion_indexes(db)
-    frames_col = db["frames"]
-    videos_col = db["videos"]
-    existing_ids = set(frames_col.distinct("video_id"))
-    existing_hashes = set(videos_col.distinct("sha256"))
-
-    indexed: list[str] = []
-    skipped: list[str] = []
-    failed: list[str] = []
-
-    video_files = [
-        p
-        for p in sorted(config.DB_VIDEOS_DIR.iterdir(), key=config.video_sort_key)
-        if p.is_file() and p.suffix.lower() in config.ALLOWED_VIDEO_EXTENSIONS
-    ]
-
-    for video_path in video_files:
-        video_id = video_path.stem
-        if video_id in existing_ids:
-            skipped.append(video_id)
-            continue
-        try:
-            file_hash = ingest.compute_file_sha256(video_path)
-            if file_hash in existing_hashes:
-                logger.warning(
-                    "Skipping '%s' (video_id='%s'): duplicate content already indexed.",
-                    video_path.name,
-                    video_id,
-                )
-                skipped.append(video_id)
-                continue
-            count = _ingest_single_video_sync(video_path, video_id, file_hash=file_hash)
-            if count > 0:
-                indexed.append(video_id)
-                existing_ids.add(video_id)
-                existing_hashes.add(file_hash)
-            else:
-                failed.append(video_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Failed indexing '%s': %s", video_path.name, exc)
-            failed.append(video_id)
-
+    """Delegate directory ingestion to DiskMongoReferenceIngestor."""
+    store = MongoFeatureStore(db=get_sync_database())
+    ingestor = DiskMongoReferenceIngestor(feature_store=store)
+    summary = ingestor.ingest_directory(config.DB_VIDEOS_DIR, force=False)
     return {
         "success": True,
-        "indexed": indexed,
-        "skipped": skipped,
-        "failed": failed,
+        "indexed": summary.indexed,
+        "skipped": summary.skipped,
+        "failed": summary.failed,
     }
 
 
@@ -291,7 +231,7 @@ async def upload_reference(
         )
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, _validate_video_file, temp_path, 0.0)
-        file_hash = await loop.run_in_executor(None, ingest.compute_file_sha256, temp_path)
+        file_hash = await loop.run_in_executor(None, compute_file_sha256, temp_path)
 
         dup_doc = await db["videos"].find_one({"sha256": file_hash}, {"video_id": 1})
         if dup_doc:
@@ -330,14 +270,14 @@ async def upload_reference(
             _cleanup(final_path)
             await db["frames"].delete_many({"video_id": video_id})
             await db["videos"].delete_many({"video_id": video_id})
-            ingest.cleanup_processed_frames(video_id)
+            cleanup_processed_frames(video_id)
         raise
     except Exception as exc:
         if moved_to_final:
             _cleanup(final_path)
             await db["frames"].delete_many({"video_id": video_id})
             await db["videos"].delete_many({"video_id": video_id})
-            ingest.cleanup_processed_frames(video_id)
+            cleanup_processed_frames(video_id)
         logger.exception("Failed uploading reference '%s': %s", video_id, exc)
         raise HTTPException(status_code=500, detail="Failed to index reference video.") from exc
     finally:
@@ -366,7 +306,7 @@ async def delete_reference(video_id: str) -> JSONResponse:
             detail=f"Reference '{safe_id}' is not indexed.",
         )
 
-    ingest.cleanup_processed_frames(safe_id)
+    cleanup_processed_frames(safe_id)
 
     return JSONResponse(
         status_code=200,
