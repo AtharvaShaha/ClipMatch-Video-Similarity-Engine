@@ -48,6 +48,7 @@ MONGO_DB_NAME: str = os.getenv("MONGO_DB_NAME", "clipmatch")
 DB_VIDEOS_DIR: Path = Path(os.getenv("DB_VIDEOS_DIR", "./db_videos"))
 PROCESSED_FRAMES_DIR: Path = Path(os.getenv("PROCESSED_FRAMES_DIR", "./processed_frames"))
 QUERY_UPLOAD_DIR: Path = Path(os.getenv("QUERY_UPLOAD_DIR", "./tmp/queries"))
+OBJECT_STORAGE_DIR: Path = Path(os.getenv("OBJECT_STORAGE_DIR", "./object_storage"))
 
 # ── NCC matching thresholds ───────────────────────────────────────────────────
 NCC_COARSE_THRESHOLD: float = float(os.getenv("NCC_COARSE_THRESHOLD", "0.75"))
@@ -82,7 +83,16 @@ MAX_REFERENCE_UPLOAD_BYTES: int = int(
     os.getenv("MAX_REFERENCE_UPLOAD_BYTES", str(500 * 1024 * 1024))
 )
 MAX_QUERY_DURATION_SEC: float = float(os.getenv("MAX_QUERY_DURATION_SEC", "120"))
+MAX_REFERENCE_DURATION_SEC: float = float(
+    os.getenv("MAX_REFERENCE_DURATION_SEC", "3600")
+)
+MAX_USER_REFERENCE_COUNT: int = int(os.getenv("MAX_USER_REFERENCE_COUNT", "50"))
+MAX_USER_REFERENCE_BYTES: int = int(
+    os.getenv("MAX_USER_REFERENCE_BYTES", str(2 * 1024 * 1024 * 1024))
+)
+INGESTION_MAX_RETRIES: int = int(os.getenv("INGESTION_MAX_RETRIES", "3"))
 CLIPMATCH_API_KEY: str = os.getenv("CLIPMATCH_API_KEY", "").strip()
+CLIPMATCH_USER_TOKENS: str = os.getenv("CLIPMATCH_USER_TOKENS", "").strip()
 ALLOW_UNAUTHENTICATED: bool = _parse_bool("ALLOW_UNAUTHENTICATED", "false")
 ALLOWED_CORS_ORIGINS: list[str] = _parse_csv_list(
     os.getenv("ALLOWED_CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000")
@@ -98,5 +108,5 @@ def video_sort_key(value: str | Path) -> tuple[int, str]:
 
 def ensure_directories() -> None:
     """Create required local directories if they don't exist."""
-    for d in (DB_VIDEOS_DIR, PROCESSED_FRAMES_DIR, QUERY_UPLOAD_DIR):
+    for d in (DB_VIDEOS_DIR, PROCESSED_FRAMES_DIR, QUERY_UPLOAD_DIR, OBJECT_STORAGE_DIR):
         d.mkdir(parents=True, exist_ok=True)

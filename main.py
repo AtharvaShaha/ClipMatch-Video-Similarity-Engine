@@ -38,6 +38,7 @@ from config import (
 from database import close_client, get_database
 from routers.match import router as match_router
 from routers.references import router as references_router
+from services.jobs import BackgroundIngestionWorker
 
 # ── Logging setup ─────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -61,9 +62,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     _ = get_database()
     logger.info("MongoDB connection initialised (db='%s').", MONGO_DB_NAME)
 
+    app.state.ingestion_worker = BackgroundIngestionWorker()
+    logger.info("Background ingestion worker started.")
+
     yield  # ← Application runs here
 
     logger.info("ClipMatch shutting down …")
+    worker = getattr(app.state, "ingestion_worker", None)
+    if worker is not None:
+        worker.shutdown(wait=True)
     await close_client()
     logger.info("MongoDB client closed.")
 

@@ -63,6 +63,7 @@ const elements = {
     statDuration: document.getElementById('statDuration'),
     uploadReference: document.getElementById('uploadReference'),
     referenceInput: document.getElementById('referenceInput'),
+    referenceVisibility: document.getElementById('referenceVisibility'),
     indexAllBtn: document.getElementById('indexAllBtn'),
     libraryList: document.getElementById('libraryList'),
     emptyLibrary: document.getElementById('emptyLibrary'),
@@ -475,6 +476,13 @@ function renderLibrary() {
 }
 
 function createVideoCard(video) {
+    const statusText = (video.status || 'ready').toUpperCase();
+    const errorHint = video.error_message
+        ? `<div class="video-meta" style="color:#ff6b6b;">⚠ ${escapeHtml(video.error_message)}</div>`
+        : '';
+    const retryBtn = video.status === 'failed'
+        ? `<button class="btn-video-action retry" data-id="${escapeHtml(video.id)}" title="Retry">↻</button>`
+        : '';
     const card = document.createElement('div');
     card.className = 'video-card';
     card.innerHTML = `
@@ -485,18 +493,44 @@ function createVideoCard(video) {
                 <span>⏱ ${video.duration_formatted}</span>
                 <span>📐 ${video.resolution}</span>
                 <span>🖼 ${formatNumber(video.frame_count)} frames</span>
+                <span>🔒 ${escapeHtml((video.visibility || 'public').toUpperCase())}</span>
             </div>
+            ${errorHint}
         </div>
-        <span class="video-status ${video.status}">${video.status.toUpperCase()}</span>
+        <span class="video-status ${escapeHtml(video.status || 'ready')}">${escapeHtml(statusText)}</span>
         <div class="video-actions">
+            ${retryBtn}
             <button class="btn-video-action delete" data-id="${escapeHtml(video.id)}" title="Remove">🗑</button>
         </div>
     `;
 
-    // Delete button
+    card.querySelector('.retry')?.addEventListener('click', () => retryVideo(video.id));
     card.querySelector('.delete').addEventListener('click', () => deleteVideo(video.id));
 
     return card;
+}
+
+async function pollIngestionJob(jobId) {
+    for (let attempt = 0; attempt < 60; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        const res = await fetch(`${API_BASE}/references/jobs/${encodeURIComponent(jobId)}`, {
+            headers: getAuthHeaders()
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok || !payload.job) {
+            throw new Error(payload.detail || 'Failed checking job status');
+        }
+        const job = payload.job;
+        elements.indexStatus.textContent = `Job ${job.status} (attempt ${job.attempt}/${job.max_attempts})...`;
+        if (job.status === 'succeeded') {
+            elements.indexBarFill.style.width = '100%';
+            return job;
+        }
+        if (job.status === 'failed') {
+            throw new Error(job.last_error || 'Background ingestion failed');
+        }
+    }
+    throw new Error('Ingestion still running in background; refresh Library shortly.');
 }
 
 async function handleReferenceUpload(e) {
@@ -514,20 +548,13 @@ async function handleReferenceUpload(e) {
     // Show modal
     elements.uploadModal.classList.remove('hidden');
     elements.indexFileName.textContent = file.name;
-    elements.indexStatus.textContent = 'Uploading and indexing...';
-    elements.indexBarFill.style.width = '0%';
-
-    // Simulate progress
-    let progress = 0;
-    const progressInterval = setInterval(() => {
-        progress += Math.random() * 10;
-        if (progress > 90) progress = 90;
-        elements.indexBarFill.style.width = progress + '%';
-    }, 500);
+    elements.indexStatus.textContent = 'Validating & queuing upload...';
+    elements.indexBarFill.style.width = '20%';
 
     try {
         const formData = new FormData();
         formData.append('video', file);
+        formData.append('visibility', elements.referenceVisibility?.value || 'private');
 
         const response = await fetch(`${API_BASE}/references`, {
             method: 'POST',
@@ -537,17 +564,23 @@ async function handleReferenceUpload(e) {
 
         const data = await response.json().catch(() => ({}));
 
-        clearInterval(progressInterval);
-        elements.indexBarFill.style.width = '100%';
-
         if (response.ok && data.success) {
-            elements.indexStatus.textContent = `Indexed ${data.frames_indexed} frames`;
-            showToast('success', 'Video indexed successfully');
+            elements.indexBarFill.style.width = '60%';
+            if (data.status === 'ready') {
+                elements.indexBarFill.style.width = '100%';
+                elements.indexStatus.textContent = 'Reference already indexed';
+                showToast('success', 'Reference already indexed');
+            } else {
+                elements.indexStatus.textContent = `Queued job ${data.job_id}...`;
+                await pollIngestionJob(data.job_id);
+                elements.indexStatus.textContent = 'Indexed successfully';
+                showToast('success', 'Video indexed successfully');
+            }
 
             setTimeout(() => {
                 closeModal();
                 loadLibrary();
-            }, 1500);
+            }, 1000);
         } else {
             const errMsg = data.detail || data.error || `Upload failed (${response.status})`;
             elements.indexStatus.textContent = 'Error: ' + errMsg;
@@ -555,12 +588,29 @@ async function handleReferenceUpload(e) {
         }
 
     } catch (error) {
-        clearInterval(progressInterval);
-        elements.indexStatus.textContent = 'Upload failed';
-        showToast('error', 'Failed to upload video');
+        elements.indexStatus.textContent = error.message || 'Upload failed';
+        showToast('error', error.message || 'Failed to upload video');
     }
 
     elements.referenceInput.value = '';
+}
+
+async function retryVideo(id) {
+    try {
+        const response = await fetch(`${API_BASE}/references/${encodeURIComponent(id)}/retry`, {
+            method: 'POST',
+            headers: getAuthHeaders()
+        });
+        const data = await response.json().catch(() => ({}));
+        if (response.ok && data.success) {
+            showToast('info', `Re-queued ${id}`);
+            loadLibrary();
+        } else {
+            showToast('error', data.detail || 'Retry failed');
+        }
+    } catch (error) {
+        showToast('error', 'Failed to retry ingestion');
+    }
 }
 
 async function indexDirectory() {

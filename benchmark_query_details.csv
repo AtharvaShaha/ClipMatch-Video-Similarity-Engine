@@ -1,0 +1,7 @@
+query_file,expected_match,true_video_id,true_start_sec,true_end_sec,query_duration_sec,dataset_videos,dataset_duration_sec,match_result,predicted_video_id,predicted_timestamp_sec,coarse_ncc_score,fine_ncc_score,orientation,elapsed_seconds,peak_traced_mb,peak_rss_mb
+negative\negative_1.mp4,negative,,,,15.00,200,12045.14,no_match,Video_10,39.21,0.6003,0.5937,mirrored,182.41,467.33,666.17
+positive\positive1_Video_01_0-35-0.mp4,positive,Video_01,,,16.02,200,12045.14,match_found,Video_01,35.02,1.0000,1.0000,normal,143.79,324.18,666.17
+negative\negative_2.mp4,negative,,,,15.00,200,12045.14,no_match,Video_125,7.50,0.6398,0.6048,mirrored,174.10,482.08,699.96
+positive\positive2_Video_05_0-15-0.mp4,positive,Video_05,,,16.02,200,12045.14,no_match,Video_05,15.01,0.7434,1.0000,normal,146.55,331.36,699.96
+negative\negative_3.mp4,negative,,,,15.00,200,12045.14,no_match,Video_125,14.67,0.6844,0.6819,mirrored,242.99,346.71,699.96
+positive\positive3_Video_12_0-10-0.mp4,positive,Video_12,,,17.02,200,12045.14,match_found,Video_12,10.00,0.9901,1.0000,normal,208.56,395.94,699.96

@@ -11,8 +11,9 @@ Defines runtime-checkable Protocol interfaces separating HTTP transport from:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, ContextManager, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -38,6 +39,63 @@ class DirectoryIngestResult:
     indexed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+
+
+@dataclass
+class VideoRecord:
+    """Metadata record for an ingested or queued reference video."""
+
+    video_id: str
+    owner: str
+    visibility: str
+    checksum: str
+    storage_backend: str
+    storage_key: str
+    filename: str
+    media_type: str
+    file_size_bytes: int
+    duration_sec: float
+    source_fps: float
+    frame_count: int = 0
+    status: str = "queued"
+    error_message: str | None = None
+    retry_count: int = 0
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass
+class IngestionJob:
+    """Background frame-extraction and indexing job state."""
+
+    job_id: str
+    video_id: str
+    owner: str
+    checksum: str
+    storage_key: str
+    idempotency_key: str
+    status: str = "queued"
+    attempt: int = 0
+    max_attempts: int = 3
+    last_error: str | None = None
+    created_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+@runtime_checkable
+class ObjectStorage(Protocol):
+    """Abstraction for storing original reference video binaries outside MongoDB."""
+
+    backend_name: str
+
+    def put_file(self, key: str, src_path: Path, content_type: str = "") -> str: ...
+
+    def open_local_path(self, key: str) -> ContextManager[Path]: ...
+
+    def exists(self, key: str) -> bool: ...
+
+    def delete(self, key: str) -> bool: ...
 
 
 @runtime_checkable

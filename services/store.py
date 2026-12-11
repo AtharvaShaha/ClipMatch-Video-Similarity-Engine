@@ -10,21 +10,26 @@ from __future__ import annotations
 
 import logging
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 import pymongo
+from pymongo import ReplaceOne
 from pymongo.errors import OperationFailure
 
 import config
 from database import get_sync_database
+from services.auth import Principal, can_view_video
 from services.frame_extractor import (
     extract_frames_at_fps,
     load_frame_from_bytes,
     load_frame_from_disk,
 )
+from services.interfaces import ObjectStorage
+from services.storage import LocalObjectStorage
 
 logger = logging.getLogger(__name__)
 
@@ -95,11 +100,24 @@ class MongoFeatureStore:
         db_videos_dir: Path | None = None,
         processed_frames_dir: Path | None = None,
         coarse_fps: int | None = None,
+        object_storage: ObjectStorage | None = None,
     ) -> None:
         self._db = db
         self._db_videos_dir = db_videos_dir
         self._processed_frames_dir = processed_frames_dir
         self._coarse_fps = coarse_fps
+        self._object_storage = object_storage
+
+    @property
+    def object_storage(self) -> ObjectStorage:
+        if self._object_storage is None:
+            self._object_storage = LocalObjectStorage()
+        return self._object_storage
+
+    def _get_col(self, name: str) -> Any | None:
+        if isinstance(self.db, dict):
+            return self.db.get(name)
+        return self.db[name]
 
     @property
     def db(self) -> Any:
@@ -144,9 +162,25 @@ class MongoFeatureStore:
                 ]
             )
 
-        videos_col = self.db["videos"]
-        videos_col.create_index([("video_id", pymongo.ASCENDING)], unique=True)
-        videos_col.create_index([("sha256", pymongo.ASCENDING)], unique=True)
+        videos_col = self._get_col("videos")
+        if videos_col is not None:
+            videos_col.create_index([("video_id", pymongo.ASCENDING)], unique=True)
+            try:
+                videos_col.create_index(
+                    [("owner", pymongo.ASCENDING), ("checksum", pymongo.ASCENDING)],
+                    unique=True,
+                    partialFilterExpression={"checksum": {"$type": "string"}},
+                )
+            except OperationFailure as exc:
+                logger.warning("Could not create (owner, checksum) index on 'videos': %s", exc)
+            videos_col.create_index([("owner", pymongo.ASCENDING), ("status", pymongo.ASCENDING)])
+
+        jobs_col = self._get_col("ingestion_jobs")
+        if jobs_col is not None:
+            jobs_col.create_index([("job_id", pymongo.ASCENDING)], unique=True)
+            jobs_col.create_index([("idempotency_key", pymongo.ASCENDING)], unique=True)
+            jobs_col.create_index([("video_id", pymongo.ASCENDING)])
+            jobs_col.create_index([("status", pymongo.ASCENDING), ("created_at", pymongo.ASCENDING)])
 
     def list_coarse_video_ids(self) -> list[str]:
         video_ids = self.db["frames"].distinct("video_id", {"fps": self.coarse_fps})
@@ -170,6 +204,41 @@ class MongoFeatureStore:
         if docs:
             self.db["frames"].insert_many(docs, ordered=False)
 
+    def upsert_frame_docs(self, docs: list[dict]) -> None:
+        """Idempotently upsert frame documents so retries never create duplicates."""
+        if not docs:
+            return
+        frames_col = self.db["frames"]
+        if hasattr(frames_col, "bulk_write"):
+            ops = [
+                ReplaceOne(
+                    {
+                        "video_id": doc["video_id"],
+                        "fps": doc["fps"],
+                        "timestamp_sec": doc["timestamp_sec"],
+                    },
+                    doc,
+                    upsert=True,
+                )
+                for doc in docs
+            ]
+            frames_col.bulk_write(ops, ordered=False)
+        else:
+            frames_col.insert_many(docs, ordered=False)
+
+    def delete_trailing_frames(
+        self, video_id: str, fps: int, max_timestamp_sec: float
+    ) -> None:
+        frames_col = self.db["frames"]
+        if hasattr(frames_col, "delete_many"):
+            frames_col.delete_many(
+                {
+                    "video_id": video_id,
+                    "fps": fps,
+                    "timestamp_sec": {"$gt": max_timestamp_sec},
+                }
+            )
+
     def has_video_frames(self, video_id: str) -> bool:
         return self.db["frames"].count_documents({"video_id": video_id}) > 0
 
@@ -177,18 +246,75 @@ class MongoFeatureStore:
         self,
         sha256: str,
         exclude_video_id: str | None = None,
+        owner: str | None = None,
     ) -> dict | None:
-        query: dict[str, Any] = {"sha256": sha256}
+        query: dict[str, Any] = {"$or": [{"checksum": sha256}, {"sha256": sha256}]}
         if exclude_video_id is not None:
             query["video_id"] = {"$ne": exclude_video_id}
+        if owner is not None:
+            query["owner"] = owner
         return self.db["videos"].find_one(query)
 
+    def get_video_record(self, video_id: str) -> dict | None:
+        videos_col = self._get_col("videos")
+        if videos_col is None or not hasattr(videos_col, "find_one"):
+            return None
+        return videos_col.find_one({"video_id": video_id}, {"_id": 0})
+
+    def get_owner_usage(self, owner: str) -> tuple[int, int]:
+        """Return (active_video_count, total_bytes) owned by *owner*."""
+        videos_col = self.db["videos"]
+        if hasattr(videos_col, "aggregate"):
+            rows = list(
+                videos_col.aggregate(
+                    [
+                        {"$match": {"owner": owner, "status": {"$ne": "deleted"}}},
+                        {
+                            "$group": {
+                                "_id": None,
+                                "count": {"$sum": 1},
+                                "total_bytes": {"$sum": "$file_size_bytes"},
+                            }
+                        },
+                    ]
+                )
+            )
+            if not rows:
+                return 0, 0
+            return int(rows[0].get("count", 0)), int(rows[0].get("total_bytes", 0))
+        return 0, 0
+
     def upsert_video_metadata(self, metadata: dict) -> None:
+        now = datetime.now(timezone.utc)
+        payload = {
+            **metadata,
+            "updated_at": metadata.get("updated_at") or now,
+        }
         self.db["videos"].update_one(
             {"video_id": metadata["video_id"]},
-            {"$set": metadata},
+            {
+                "$set": payload,
+                "$setOnInsert": {"created_at": metadata.get("created_at") or now},
+            },
             upsert=True,
         )
+
+    def list_visible_coarse_video_ids(self, principal: Principal) -> list[str]:
+        """Return coarse-indexed video_ids visible to *principal*."""
+        all_ids = self.list_coarse_video_ids()
+        if principal.is_admin:
+            return all_ids
+        records_by_id: dict[str, dict] = {}
+        videos_col = self.db["videos"]
+        if hasattr(videos_col, "find"):
+            for doc in videos_col.find({"video_id": {"$in": all_ids}}, {"_id": 0}):
+                records_by_id[doc["video_id"]] = doc
+        return [
+            vid
+            for vid in all_ids
+            if can_view_video(principal, records_by_id.get(vid))
+            and (records_by_id.get(vid, {}).get("status", "ready") == "ready")
+        ]
 
     def list_video_summaries(self) -> list[dict]:
         pipeline = [
@@ -205,19 +331,45 @@ class MongoFeatureStore:
         return sorted(rows, key=lambda row: config.video_sort_key(str(row["_id"])))
 
     def delete_video(self, video_id: str) -> dict[str, int]:
+        video_doc = self.get_video_record(video_id)
         frames_res = self.db["frames"].delete_many({"video_id": video_id})
         videos_res = self.db["videos"].delete_many({"video_id": video_id})
+        jobs_deleted = 0
+        jobs_col = self._get_col("ingestion_jobs")
+        if jobs_col is not None and hasattr(jobs_col, "delete_many"):
+            jobs_res = jobs_col.delete_many({"video_id": video_id})
+            jobs_deleted = int(getattr(jobs_res, "deleted_count", 0))
+
+        storage_deleted = False
+        storage_key = (video_doc or {}).get("storage_key")
+        if storage_key:
+            storage_deleted = self.object_storage.delete(storage_key)
+
         cleanup_processed_frames(video_id, processed_frames_dir=self.processed_frames_dir)
         return {
             "deleted_frames": int(frames_res.deleted_count),
             "deleted_videos": int(videos_res.deleted_count),
+            "deleted_jobs": jobs_deleted,
+            "deleted_object": int(storage_deleted),
         }
 
     def resolve_video_paths(
         self, video_ids: list[str] | None = None
     ) -> dict[str, Path]:
         target_ids = video_ids if video_ids is not None else self.list_coarse_video_ids()
-        return resolve_video_paths_in_dir(target_ids, self.db_videos_dir)
+        mapping: dict[str, Path] = {}
+        fallback_ids: list[str] = []
+        for vid in target_ids:
+            doc = self.get_video_record(vid)
+            storage_key = (doc or {}).get("storage_key")
+            if storage_key and self.object_storage.exists(storage_key):
+                with self.object_storage.open_local_path(storage_key) as local_path:
+                    mapping[vid] = local_path
+            else:
+                fallback_ids.append(vid)
+        if fallback_ids:
+            mapping.update(resolve_video_paths_in_dir(fallback_ids, self.db_videos_dir))
+        return mapping
 
 
 class LocalFeatureStore:

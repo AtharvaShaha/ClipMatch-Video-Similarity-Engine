@@ -9,17 +9,146 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import cv2
 import numpy as np
 
 import config
 from services.interfaces import DirectoryIngestResult, FeatureStore, IngestResult
-from services.store import MongoFeatureStore, cleanup_processed_frames
+from services.store import MongoFeatureStore
 
 logger = logging.getLogger(__name__)
+
+
+class MediaValidationError(ValueError):
+    """Raised when an uploaded file fails container, frame, or duration checks."""
+
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class QuotaExceededError(ValueError):
+    """Raised when an owner exceeds reference count or storage quota."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.status_code = 429
+
+
+_CONTAINER_SIGNATURES: dict[str, tuple[str, ...]] = {
+    "video/mp4": (".mp4", ".mov"),
+    "video/quicktime": (".mov", ".mp4"),
+    "video/x-msvideo": (".avi",),
+    "video/x-matroska": (".mkv", ".webm"),
+    "video/webm": (".webm", ".mkv"),
+    "video/x-flv": (".flv",),
+}
+
+
+def detect_media_container(file_path: Path, expected_suffix: str = "") -> str | None:
+    """Inspect magic bytes to identify the actual video container format."""
+    with file_path.open("rb") as fh:
+        header = fh.read(32)
+    if len(header) < 12:
+        return None
+
+    suffix = expected_suffix.lower()
+    if header[4:8] == b"ftyp":
+        return "video/quicktime" if suffix == ".mov" else "video/mp4"
+    if header[:4] == b"RIFF" and header[8:12] == b"AVI ":
+        return "video/x-msvideo"
+    if header[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm" if suffix == ".webm" else "video/x-matroska"
+    if header[:3] == b"FLV":
+        return "video/x-flv"
+    return None
+
+
+def validate_media_container(
+    file_path: Path,
+    expected_suffix: str,
+    max_duration_sec: float = 0.0,
+) -> dict[str, Any]:
+    """
+    Validate actual container signature, decodable video stream, resolution, and duration.
+    """
+    detected_type = detect_media_container(file_path, expected_suffix=expected_suffix)
+    if detected_type is None:
+        raise MediaValidationError(
+            "Uploaded file signature does not match a supported video container.",
+            status_code=415,
+        )
+
+    allowed_exts = _CONTAINER_SIGNATURES.get(detected_type, ())
+    if expected_suffix.lower() not in allowed_exts:
+        raise MediaValidationError(
+            f"File extension '{expected_suffix}' does not match detected media '{detected_type}'.",
+            status_code=415,
+        )
+
+    cap = cv2.VideoCapture(str(file_path))
+    if not cap.isOpened():
+        raise MediaValidationError("Invalid or unreadable video file.", status_code=400)
+
+    try:
+        width = float(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0.0)
+        height = float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0.0)
+        source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        ret, _ = cap.read()
+        if not ret or width <= 0 or height <= 0:
+            raise MediaValidationError(
+                "Uploaded file does not contain decodable video frames.",
+                status_code=400,
+            )
+
+        duration_sec = (
+            frame_count / source_fps if source_fps > 0 and frame_count > 0 else 0.0
+        )
+        if duration_sec <= 0.0:
+            raise MediaValidationError(
+                "Unable to determine a positive video duration.",
+                status_code=400,
+            )
+        if max_duration_sec > 0 and duration_sec > max_duration_sec:
+            raise MediaValidationError(
+                f"Video exceeds maximum allowed duration of {max_duration_sec:.0f}s.",
+                status_code=413,
+            )
+        return {
+            "media_type": detected_type,
+            "width": int(width),
+            "height": int(height),
+            "source_fps": round(source_fps, 2),
+            "frame_count": int(frame_count),
+            "duration_sec": round(duration_sec, 2),
+        }
+    finally:
+        cap.release()
+
+
+def check_owner_quota(
+    store: MongoFeatureStore,
+    owner: str,
+    new_file_bytes: int,
+) -> None:
+    """Enforce per-owner reference count and total storage-byte limits."""
+    count, total_bytes = store.get_owner_usage(owner)
+    if config.MAX_USER_REFERENCE_COUNT > 0 and count >= config.MAX_USER_REFERENCE_COUNT:
+        raise QuotaExceededError(
+            f"Reference quota exceeded: max {config.MAX_USER_REFERENCE_COUNT} videos per user."
+        )
+    if (
+        config.MAX_USER_REFERENCE_BYTES > 0
+        and (total_bytes + new_file_bytes) > config.MAX_USER_REFERENCE_BYTES
+    ):
+        raise QuotaExceededError(
+            f"Storage quota exceeded: limit is {config.MAX_USER_REFERENCE_BYTES} bytes per user."
+        )
 
 
 def compute_file_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -56,6 +185,12 @@ def build_video_metadata(
     video_id: str,
     sha256: str,
     frame_count: int,
+    owner: str = "system",
+    visibility: str = "public",
+    storage_backend: str = "local",
+    storage_key: str = "",
+    media_type: str = "",
+    status: str = "ready",
 ) -> dict:
     """Build lightweight metadata doc for the 'videos' collection (no video bytes)."""
     cap = cv2.VideoCapture(str(video_path))
@@ -70,14 +205,25 @@ def build_video_metadata(
     duration_sec = (
         total_frames / source_fps if source_fps > 0 and total_frames > 0 else 0.0
     )
+    now = datetime.now(timezone.utc)
     return {
         "video_id": video_id,
+        "owner": owner,
+        "visibility": visibility,
+        "checksum": sha256,
         "sha256": sha256,
+        "storage_backend": storage_backend,
+        "storage_key": storage_key,
         "filename": video_path.name,
+        "media_type": media_type or (detect_media_container(video_path, video_path.suffix) or "video/mp4"),
         "file_size_bytes": video_path.stat().st_size,
         "duration_sec": round(duration_sec, 2),
         "source_fps": round(source_fps, 2),
         "frame_count": frame_count,
+        "status": status,
+        "error_message": None,
+        "retry_count": 0,
+        "updated_at": now,
     }
 
 
@@ -187,13 +333,33 @@ class DiskMongoReferenceIngestor:
         if self._frame_extractor_fn is not None:
             return self._frame_extractor_fn(video_path, video_id, fps)
         processed_dir = getattr(self.feature_store, "processed_frames_dir", None)
-        return extract_and_store_video_frames(
+        save_fn = getattr(
+            self.feature_store,
+            "upsert_frame_docs",
+            self.feature_store.save_frame_docs,
+        )
+        max_ts = -1.0
+        count = extract_and_store_video_frames(
             video_path,
             video_id,
             fps,
-            self.feature_store.save_frame_docs,
+            save_fn,
             processed_frames_dir=processed_dir,
         )
+        if count > 0 and hasattr(self.feature_store, "delete_trailing_frames"):
+            # Clean trailing stale frames only when re-ingesting with shorter clip
+            cap = cv2.VideoCapture(str(video_path))
+            if cap.isOpened():
+                try:
+                    sfps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+                    fcnt = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+                    if sfps > 0 and fcnt > 0:
+                        max_ts = round(fcnt / sfps, 4) + 0.001
+                finally:
+                    cap.release()
+            if max_ts > 0:
+                self.feature_store.delete_trailing_frames(video_id, fps, max_ts)
+        return count
 
     def ingest_video(
         self,

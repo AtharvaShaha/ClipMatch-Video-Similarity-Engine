@@ -1,0 +1,2 @@
+coarse_threshold,fine_threshold,total_queries,true_positives,true_negatives,false_positives,false_negatives,accuracy_pct,precision,recall,specificity,f1_score,timestamp_labelled_queries,timestamp_hits
+0.75,0.85,6,2,3,0,1,83.33,1.0,0.6667,1.0,0.8,0,0

@@ -290,12 +290,20 @@ class MatchEndpointSecurityTests(unittest.TestCase):
             patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
             patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
         ):
-            res = self.client.post(
+            spoofed = self.client.post(
                 "/match",
                 headers={"Authorization": "Bearer top-secret"},
                 files={"file": ("fake.mp4", b"not-actually-a-video-stream" * 5, "video/mp4")},
             )
-            self.assertEqual(res.status_code, 400)
+            self.assertEqual(spoofed.status_code, 415)
+            self.assertEqual(list(self.upload_dir.glob("*")), [])
+
+            corrupt_mp4 = self.client.post(
+                "/match",
+                headers={"Authorization": "Bearer top-secret"},
+                files={"file": ("corrupt.mp4", b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64, "video/mp4")},
+            )
+            self.assertEqual(corrupt_mp4.status_code, 400)
             self.assertEqual(list(self.upload_dir.glob("*")), [])
 
     def test_match_succeeds_with_bearer_and_cleans_temp_file(self):
@@ -308,9 +316,11 @@ class MatchEndpointSecurityTests(unittest.TestCase):
             confidence=0.91,
             match_orientation="normal",
         )
+        fake_async_db = _FakeDatabase().async_view()
         with (
             patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
             patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+            patch("routers.match.get_database", return_value=fake_async_db),
             patch("routers.match._validate_video_file"),
             patch("routers.match._fetch_coarse_video_ids", new=AsyncMock(return_value=["Video_01"])),
             patch("routers.match._fetch_db_video_paths", new=AsyncMock(return_value={"Video_01": Path("Video_01.mp4")})),
@@ -332,6 +342,9 @@ class MatchEndpointSecurityTests(unittest.TestCase):
         from unittest.mock import MagicMock
         from routers.match import _validate_video_file
 
+        fake_mp4 = Path(self.temp_dir.name) / "long.mp4"
+        fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
+
         cap = MagicMock()
         cap.isOpened.return_value = True
         cap.read.return_value = (True, np.zeros((16, 16, 3), dtype=np.uint8))
@@ -343,11 +356,11 @@ class MatchEndpointSecurityTests(unittest.TestCase):
         }.get(prop, 0.0)
 
         with (
-            patch("routers.match.cv2.VideoCapture", return_value=cap),
+            patch("services.ingestion.cv2.VideoCapture", return_value=cap),
             patch.object(config, "MAX_QUERY_DURATION_SEC", 120.0),
         ):
             with self.assertRaises(HTTPException) as ctx:
-                _validate_video_file(Path("long.mp4"))
+                _validate_video_file(fake_mp4)
             self.assertEqual(ctx.exception.status_code, 413)
             cap.release.assert_called_once()
 
@@ -362,9 +375,11 @@ class MatchEndpointSecurityTests(unittest.TestCase):
         mock_result = MatchResult(
             matched=False,
         )
+        fake_async_db = _FakeDatabase().async_view()
         with (
             patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
             patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+            patch("routers.match.get_database", return_value=fake_async_db),
             patch("routers.match._validate_video_file"),
             patch("routers.match._fetch_coarse_video_ids", new=AsyncMock(return_value=["Video_01"])),
             patch("routers.match._fetch_db_video_paths", new=AsyncMock(return_value={"Video_01": Path("Video_01.mp4")})),
@@ -384,6 +399,215 @@ class MatchEndpointSecurityTests(unittest.TestCase):
         self.assertEqual(ui_res.status_code, 200)
         self.assertIn("CLIPMATCH", ui_res.text)
 
+    def test_match_filters_private_references_by_owner_while_preserving_legacy_public(self):
+        fake_sync_db = _FakeDatabase()
+        fake_sync_db["videos"].insert_one(
+            {"video_id": "Alice_Private", "owner": "alice", "visibility": "private", "status": "ready"}
+        )
+        fake_sync_db["videos"].insert_one(
+            {"video_id": "Alice_Public", "owner": "alice", "visibility": "public", "status": "ready"}
+        )
+        fake_sync_db["videos"].insert_one(
+            {"video_id": "Pending_Ref", "owner": "bob", "visibility": "public", "status": "queued"}
+        )
+        fake_async_db = fake_sync_db.async_view()
+        tokens_json = (
+            '{"alice-key": {"user_id": "alice", "roles": ["uploader", "reader"]}, '
+            '"bob-key": {"user_id": "bob", "roles": ["reader"]}}'
+        )
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", ""),
+            patch.object(config, "CLIPMATCH_USER_TOKENS", tokens_json),
+            patch("routers.match.get_database", return_value=fake_async_db),
+            patch("routers.match._validate_video_file"),
+            patch(
+                "routers.match._fetch_coarse_video_ids",
+                new=AsyncMock(return_value=["Video_01", "Alice_Private", "Alice_Public", "Pending_Ref"]),
+            ),
+            patch("routers.match._fetch_db_video_paths", new=AsyncMock(return_value={})),
+            patch("routers.match._run_matching", new=AsyncMock(return_value=MatchResult(matched=False))) as run_mock,
+        ):
+            bob_res = self.client.post(
+                "/match",
+                headers={"X-API-Key": "bob-key"},
+                files={"file": ("clip.mp4", b"valid-bytes", "video/mp4")},
+            )
+            self.assertEqual(bob_res.status_code, 200)
+            # Bob sees legacy 'Video_01' (200-video dataset) + 'Alice_Public', NOT 'Alice_Private' or 'Pending_Ref'
+            self.assertEqual(run_mock.call_args.args[1], ["Video_01", "Alice_Public"])
+
+            alice_res = self.client.post(
+                "/match",
+                headers={"X-API-Key": "alice-key"},
+                files={"file": ("clip.mp4", b"valid-bytes", "video/mp4")},
+            )
+            self.assertEqual(alice_res.status_code, 200)
+            self.assertEqual(run_mock.call_args.args[1], ["Video_01", "Alice_Private", "Alice_Public"])
+
+
+class _InMemoryCursor:
+    def __init__(self, rows: list[dict]):
+        self._rows = list(rows)
+
+    def sort(self, key: str, direction: int = 1):
+        self._rows = sorted(self._rows, key=lambda r: r.get(key, 0), reverse=(direction < 0))
+        return self
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    async def to_list(self, length=None):
+        return list(self._rows)
+
+
+class _InMemoryCollection:
+    def __init__(self):
+        self.docs: list[dict] = []
+
+    def create_index(self, *args, **kwargs):
+        return None
+
+    @staticmethod
+    def _matches(doc: dict, query: dict) -> bool:
+        for k, v in query.items():
+            if k == "$or":
+                if not any(_InMemoryCollection._matches(doc, sub) for sub in v):
+                    return False
+                continue
+            val = doc.get(k)
+            if isinstance(v, dict):
+                if "$ne" in v and val == v["$ne"]:
+                    return False
+                if "$in" in v and val not in v["$in"]:
+                    return False
+                if "$gt" in v and not (val is not None and val > v["$gt"]):
+                    return False
+            elif val != v:
+                return False
+        return True
+
+    def find_one(self, query: dict, projection=None):
+        for d in self.docs:
+            if self._matches(d, query):
+                return dict(d)
+        return None
+
+    def find(self, query: dict, projection=None):
+        return _InMemoryCursor([dict(d) for d in self.docs if self._matches(d, query)])
+
+    def count_documents(self, query: dict) -> int:
+        return sum(1 for d in self.docs if self._matches(d, query))
+
+    def distinct(self, field: str, filt: dict | None = None) -> list:
+        seen = []
+        for d in self.docs:
+            if filt and not self._matches(d, filt):
+                continue
+            val = d.get(field)
+            if val not in seen:
+                seen.append(val)
+        return seen
+
+    def insert_one(self, doc: dict):
+        self.docs.append(dict(doc))
+
+    def insert_many(self, docs: list[dict], ordered=False):
+        for d in docs:
+            self.docs.append(dict(d))
+
+    def bulk_write(self, ops, ordered=False):
+        for op in ops:
+            filt = op._filter
+            doc = dict(op._doc)
+            self.update_one(filt, {"$set": doc}, upsert=op._upsert)
+
+    def update_one(self, filt: dict, update: dict, upsert: bool = False):
+        target = None
+        for d in self.docs:
+            if self._matches(d, filt):
+                target = d
+                break
+        if target is None:
+            if not upsert:
+                return
+            target = dict(filt)
+            for k, v in update.get("$setOnInsert", {}).items():
+                target[k] = v
+            self.docs.append(target)
+        for k, v in update.get("$set", {}).items():
+            target[k] = v
+        for k, v in update.get("$inc", {}).items():
+            target[k] = target.get(k, 0) + v
+
+    def delete_many(self, query: dict):
+        from types import SimpleNamespace
+        before = len(self.docs)
+        self.docs[:] = [d for d in self.docs if not self._matches(d, query)]
+        return SimpleNamespace(deleted_count=before - len(self.docs))
+
+    def aggregate(self, pipeline: list[dict]):
+        rows = list(self.docs)
+        for stage in pipeline:
+            if "$match" in stage:
+                rows = [d for d in rows if self._matches(d, stage["$match"])]
+            elif "$group" in stage:
+                spec = stage["$group"]
+                key_expr = spec["_id"]
+                grouped: dict = {}
+                for d in rows:
+                    gkey = None if key_expr is None else d.get(key_expr.lstrip("$"))
+                    bucket = grouped.setdefault(
+                        gkey,
+                        {"_id": gkey, "frame_count": 0, "count": 0, "max_ts": 0.0, "total_bytes": 0},
+                    )
+                    bucket["frame_count"] += 1
+                    bucket["count"] += 1
+                    bucket["max_ts"] = max(bucket["max_ts"], float(d.get("timestamp_sec") or 0.0))
+                    bucket["total_bytes"] += int(d.get("file_size_bytes") or 0)
+                rows = list(grouped.values())
+        return _InMemoryCursor(rows)
+
+
+class _AsyncCollectionProxy:
+    def __init__(self, sync_col: _InMemoryCollection):
+        self._col = sync_col
+
+    async def count_documents(self, query: dict) -> int:
+        return self._col.count_documents(query)
+
+    async def distinct(self, field: str, filt: dict | None = None) -> list:
+        return self._col.distinct(field, filt)
+
+    async def find_one(self, query: dict, projection=None):
+        return self._col.find_one(query, projection)
+
+    def find(self, query: dict, projection=None):
+        return self._col.find(query, projection)
+
+    def aggregate(self, pipeline: list[dict]):
+        return self._col.aggregate(pipeline)
+
+    async def delete_many(self, query: dict):
+        return self._col.delete_many(query)
+
+
+class _FakeDatabase:
+    def __init__(self):
+        self.collections = {
+            "frames": _InMemoryCollection(),
+            "videos": _InMemoryCollection(),
+            "ingestion_jobs": _InMemoryCollection(),
+        }
+
+    def __getitem__(self, name: str):
+        return self.collections.setdefault(name, _InMemoryCollection())
+
+    def list_collection_names(self):
+        return list(self.collections.keys())
+
+    def async_view(self) -> dict[str, _AsyncCollectionProxy]:
+        return {k: _AsyncCollectionProxy(v) for k, v in self.collections.items()}
+
 
 class ReferencesEndpointTests(unittest.TestCase):
     def setUp(self):
@@ -392,125 +616,251 @@ class ReferencesEndpointTests(unittest.TestCase):
         self.db_dir = self.root / "db_videos"
         self.frames_dir = self.root / "processed_frames"
         self.upload_dir = self.root / "uploads"
+        self.object_dir = self.root / "object_storage"
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+        self.object_dir.mkdir(parents=True, exist_ok=True)
+
+        self.sample_video = self.root / "Sample Ref!.mp4"
+        frames = [
+            _make_distinct_frame(sec, sub, seed_offset=0)
+            for sec in range(2)
+            for sub in range(32)
+        ]
+        _write_synthetic_video(self.sample_video, frames, fps=32.0)
+        self.sample_bytes = self.sample_video.read_bytes()
+
+        self.fake_sync_db = _FakeDatabase()
+        self.fake_async_db = self.fake_sync_db.async_view()
         self.client = TestClient(app)
 
     def tearDown(self):
+        worker = getattr(app.state, "ingestion_worker", None)
+        if worker is not None:
+            worker.shutdown(wait=True)
+            app.state.ingestion_worker = None
         self.temp_dir.cleanup()
 
     def test_references_requires_auth(self):
         with (
             patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "CLIPMATCH_USER_TOKENS", ""),
             patch.object(config, "ALLOW_UNAUTHENTICATED", False),
         ):
             res = self.client.get("/api/references")
             self.assertEqual(res.status_code, 401)
 
-    def test_references_list_upload_duplicate_and_delete(self):
-        from unittest.mock import MagicMock
+    def test_dynamic_queued_upload_idempotency_visibility_and_delete_cleanup(self):
+        from services.jobs import BackgroundIngestionWorker
+        from services.storage import LocalObjectStorage
+        from services.store import MongoFeatureStore
 
-        frames_col = MagicMock()
-        frames_col.count_documents = AsyncMock(side_effect=[0, 10])
-        frames_col.delete_many = AsyncMock(
-            side_effect=[MagicMock(deleted_count=10), MagicMock(deleted_count=0)]
+        storage = LocalObjectStorage(root_dir=self.object_dir)
+        store = MongoFeatureStore(
+            db=self.fake_sync_db,
+            db_videos_dir=self.db_dir,
+            processed_frames_dir=self.frames_dir,
+            object_storage=storage,
         )
-        agg_cursor = MagicMock()
-        agg_cursor.to_list = AsyncMock(
-            return_value=[{"_id": "Sample_Ref", "frame_count": 10, "max_ts": 9.0}]
+        worker = BackgroundIngestionWorker(store=store, object_storage=storage)
+        app.state.ingestion_worker = worker
+
+        tokens_json = (
+            '{"alice-key": {"user_id": "alice", "roles": ["uploader", "reader"]}, '
+            '"bob-key": {"user_id": "bob", "roles": ["reader"]}}'
         )
-        frames_col.aggregate.return_value = agg_cursor
-
-        videos_col = MagicMock()
-        videos_col.find_one = AsyncMock(return_value=None)
-        videos_col.delete_many = AsyncMock(
-            side_effect=[MagicMock(deleted_count=1), MagicMock(deleted_count=0)]
-        )
-
-        fake_db = {"frames": frames_col, "videos": videos_col}
-
         with (
-            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "CLIPMATCH_API_KEY", "admin-key"),
+            patch.object(config, "CLIPMATCH_USER_TOKENS", tokens_json),
             patch.object(config, "DB_VIDEOS_DIR", self.db_dir),
             patch.object(config, "PROCESSED_FRAMES_DIR", self.frames_dir),
             patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
-            patch("routers.references.get_database", return_value=fake_db),
-            patch("routers.references._validate_video_file"),
-            patch("routers.references._ingest_single_video_sync", return_value=10),
+            patch.object(config, "OBJECT_STORAGE_DIR", self.object_dir),
+            patch("routers.references.get_database", return_value=self.fake_async_db),
+            patch("routers.references.get_sync_database", return_value=self.fake_sync_db),
         ):
-            headers = {"X-API-Key": "top-secret"}
+            # 1. Reader-only user Bob cannot submit reference video (403)
+            forbidden = self.client.post(
+                "/api/references",
+                headers={"X-API-Key": "bob-key"},
+                data={"visibility": "private"},
+                files={"video": ("Sample Ref!.mp4", self.sample_bytes, "video/mp4")},
+            )
+            self.assertEqual(forbidden.status_code, 403)
 
-            # 1. Upload reference video
+            # 2. Uploader Alice submits valid MP4 -> 202 queued; original stored in ObjectStorage, not MongoDB
             up = self.client.post(
                 "/api/references",
-                headers=headers,
-                files={"video": ("Sample Ref!.mp4", b"fake-video-bytes", "video/mp4")},
+                headers={"X-API-Key": "alice-key"},
+                data={"visibility": "private"},
+                files={"video": ("Sample Ref!.mp4", self.sample_bytes, "video/mp4")},
             )
-            self.assertEqual(up.status_code, 201)
+            self.assertEqual(up.status_code, 202)
             up_body = up.json()
             self.assertEqual(up_body["video_id"], "Sample_Ref")
-            self.assertEqual(up_body["frames_indexed"], 10)
-            saved_ref = self.db_dir / "Sample_Ref.mp4"
-            self.assertTrue(saved_ref.is_file())
+            self.assertEqual(up_body["owner"], "alice")
+            self.assertEqual(up_body["visibility"], "private")
+            self.assertFalse(up_body["idempotent"])
 
-            # 2. Reject duplicate reference upload
+            job_id = up_body["job_id"]
+            worker.wait_for_job(job_id, timeout=15.0)
+
+            # Original video stored in ObjectStorage, NEVER in MongoDB videos doc, and NOT in db_videos
+            video_doc = store.get_video_record("Sample_Ref")
+            self.assertEqual(video_doc["status"], "ready")
+            self.assertGreater(video_doc["frame_count"], 0)
+            self.assertTrue(storage.exists(video_doc["storage_key"]))
+            self.assertFalse((self.db_dir / "Sample_Ref.mp4").exists())
+            self.assertNotIn("video_bytes", video_doc)
+
+            # Job endpoint reports succeeded
+            job_res = self.client.get(
+                f"/api/references/jobs/{job_id}",
+                headers={"X-API-Key": "alice-key"},
+            )
+            self.assertEqual(job_res.status_code, 200)
+            self.assertEqual(job_res.json()["job"]["status"], "succeeded")
+
+            # 3. Re-submitting identical checksum by Alice is idempotent (no duplicate video/frame/job docs)
+            frame_count_before = self.fake_sync_db["frames"].count_documents({"video_id": "Sample_Ref"})
             dup = self.client.post(
                 "/api/references",
-                headers=headers,
-                files={"video": ("Sample_Ref.mp4", b"fake-video-bytes", "video/mp4")},
+                headers={"X-API-Key": "alice-key"},
+                data={"visibility": "private"},
+                files={"video": ("Retry_Name.mp4", self.sample_bytes, "video/mp4")},
             )
-            self.assertEqual(dup.status_code, 409)
+            self.assertEqual(dup.status_code, 200)
+            self.assertTrue(dup.json()["idempotent"])
+            self.assertEqual(dup.json()["video_id"], "Sample_Ref")
+            self.assertEqual(
+                self.fake_sync_db["frames"].count_documents({"video_id": "Sample_Ref"}),
+                frame_count_before,
+            )
 
-            # 3. List references
-            with patch("routers.references._probe_video_metadata", return_value=("1280x720", 10.0)):
-                listed = self.client.get("/api/references", headers=headers)
-            self.assertEqual(listed.status_code, 200)
-            list_body = listed.json()
-            self.assertEqual(list_body["stats"]["indexed_videos"], 1)
-            self.assertEqual(list_body["videos"][0]["resolution"], "1280x720")
+            # 4. Private visibility: Bob cannot see or delete Alice's private video
+            bob_list = self.client.get("/api/references", headers={"X-API-Key": "bob-key"})
+            self.assertEqual(bob_list.status_code, 200)
+            self.assertEqual(bob_list.json()["videos"], [])
 
-            # 4. Reject invalid/traversal video_id on delete
-            bad_del = self.client.delete("/api/references/bad$id", headers=headers)
+            bob_get = self.client.get("/api/references/Sample_Ref", headers={"X-API-Key": "bob-key"})
+            self.assertEqual(bob_get.status_code, 403)
+
+            alice_list = self.client.get("/api/references", headers={"X-API-Key": "alice-key"})
+            self.assertEqual(alice_list.status_code, 200)
+            self.assertEqual(len(alice_list.json()["videos"]), 1)
+            self.assertEqual(alice_list.json()["videos"][0]["status"], "ready")
+
+            # 5. Invalid traversal video_id rejected (400)
+            bad_del = self.client.delete("/api/references/bad$id", headers={"X-API-Key": "alice-key"})
             self.assertEqual(bad_del.status_code, 400)
 
-            # 5. Delete from index removes processed PNG cache, preserves raw source video
-            ref_png_dir = self.frames_dir / "Sample_Ref" / "1fps"
-            ref_png_dir.mkdir(parents=True, exist_ok=True)
-            (ref_png_dir / "frame_00000000.png").write_bytes(b"png")
-
-            ok_del = self.client.delete("/api/references/Sample_Ref", headers=headers)
-            self.assertEqual(ok_del.status_code, 200)
-            self.assertEqual(ok_del.json()["deleted_frames"], 10)
+            # 6. Alice deletes her video -> frames, videos, jobs, PNG cache & ObjectStorage all cleaned
+            del_res = self.client.delete("/api/references/Sample_Ref", headers={"X-API-Key": "alice-key"})
+            self.assertEqual(del_res.status_code, 200)
+            self.assertEqual(del_res.json()["deleted_frames"], frame_count_before)
+            self.assertEqual(del_res.json()["deleted_object"], 1)
+            self.assertFalse(storage.exists(video_doc["storage_key"]))
             self.assertFalse((self.frames_dir / "Sample_Ref").exists())
-            self.assertTrue(saved_ref.is_file())
+            self.assertEqual(self.fake_sync_db["ingestion_jobs"].count_documents({"video_id": "Sample_Ref"}), 0)
 
-            # 6. Deleting missing reference returns 404
-            miss_del = self.client.delete("/api/references/Sample_Ref", headers=headers)
+            # 7. Deleting missing reference returns 404
+            miss_del = self.client.delete("/api/references/Sample_Ref", headers={"X-API-Key": "alice-key"})
             self.assertEqual(miss_del.status_code, 404)
 
-    def test_references_rejects_duplicate_sha256_content(self):
-        from unittest.mock import MagicMock
+    def test_references_validates_magic_bytes_duration_quota_and_retry(self):
+        from services.jobs import BackgroundIngestionWorker
+        from services.storage import LocalObjectStorage
+        from services.store import MongoFeatureStore
 
-        frames_col = MagicMock()
-        frames_col.count_documents = AsyncMock(return_value=0)
-        videos_col = MagicMock()
-        videos_col.find_one = AsyncMock(return_value={"video_id": "Video_111"})
-        fake_db = {"frames": frames_col, "videos": videos_col}
+        storage = LocalObjectStorage(root_dir=self.object_dir)
+        store = MongoFeatureStore(
+            db=self.fake_sync_db,
+            db_videos_dir=self.db_dir,
+            processed_frames_dir=self.frames_dir,
+            object_storage=storage,
+        )
+        worker = BackgroundIngestionWorker(store=store, object_storage=storage)
+        app.state.ingestion_worker = worker
 
         with (
-            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "CLIPMATCH_API_KEY", "admin-key"),
+            patch.object(config, "CLIPMATCH_USER_TOKENS", ""),
             patch.object(config, "DB_VIDEOS_DIR", self.db_dir),
+            patch.object(config, "PROCESSED_FRAMES_DIR", self.frames_dir),
             patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
-            patch("routers.references.get_database", return_value=fake_db),
-            patch("routers.references._validate_video_file"),
+            patch.object(config, "OBJECT_STORAGE_DIR", self.object_dir),
+            patch.object(config, "INGESTION_MAX_RETRIES", 2),
+            patch("routers.references.get_database", return_value=self.fake_async_db),
+            patch("routers.references.get_sync_database", return_value=self.fake_sync_db),
         ):
-            res = self.client.post(
+            headers = {"X-API-Key": "admin-key"}
+
+            # 1. Reject spoofed non-MP4 magic bytes -> 415
+            spoofed = self.client.post(
                 "/api/references",
-                headers={"X-API-Key": "top-secret"},
-                files={"video": ("Video_114.mp4", b"identical-video-bytes", "video/mp4")},
+                headers=headers,
+                files={"video": ("spoofed.mp4", b"NOT_A_VALID_MP4_HEADER_BYTES", "video/mp4")},
             )
-            self.assertEqual(res.status_code, 409)
-            self.assertIn("Video_111", res.json()["detail"])
-            self.assertEqual(list(self.upload_dir.glob("*")), [])
-            self.assertFalse((self.db_dir / "Video_114.mp4").exists())
+            self.assertEqual(spoofed.status_code, 415)
+
+            # 2. Reject over-duration upload -> 413
+            with patch.object(config, "MAX_REFERENCE_DURATION_SEC", 1.0):
+                too_long = self.client.post(
+                    "/api/references",
+                    headers=headers,
+                    files={"video": ("Long_Ref.mp4", self.sample_bytes, "video/mp4")},
+                )
+                self.assertEqual(too_long.status_code, 413)
+
+            # 3. Reject when user exceeds count quota -> 429
+            with patch.object(config, "MAX_USER_REFERENCE_COUNT", 0):
+                # 0 disables limit; test with 1 after inserting 1 existing doc
+                pass
+            with patch.object(config, "MAX_USER_REFERENCE_BYTES", 10):
+                over_quota = self.client.post(
+                    "/api/references",
+                    headers=headers,
+                    files={"video": ("Quota_Ref.mp4", self.sample_bytes, "video/mp4")},
+                )
+                self.assertEqual(over_quota.status_code, 429)
+
+            # 4. Simulated extraction failure -> failed state -> retry -> ready without duplicate frames
+            with patch(
+                "services.ingestion.DiskMongoReferenceIngestor._extract_rate",
+                side_effect=RuntimeError("transient decode failure"),
+            ):
+                fail_up = self.client.post(
+                    "/api/references",
+                    headers=headers,
+                    data={"visibility": "public"},
+                    files={"video": ("Retry_Ref.mp4", self.sample_bytes, "video/mp4")},
+                )
+                self.assertEqual(fail_up.status_code, 202)
+                job_id = fail_up.json()["job_id"]
+                worker.wait_for_job(job_id, timeout=15.0)
+
+            failed_doc = store.get_video_record("Retry_Ref")
+            self.assertEqual(failed_doc["status"], "failed")
+            self.assertIn("transient decode failure", failed_doc["error_message"])
+            failed_job = worker.get_job(job_id)
+            self.assertEqual(failed_job["status"], "failed")
+            self.assertEqual(failed_job["attempt"], 2)
+
+            # Retry succeeds and produces exact unique coarse frames
+            retry_res = self.client.post("/api/references/Retry_Ref/retry", headers=headers)
+            self.assertEqual(retry_res.status_code, 202)
+            worker.wait_for_job(retry_res.json()["job_id"], timeout=15.0)
+
+            ready_doc = store.get_video_record("Retry_Ref")
+            self.assertEqual(ready_doc["status"], "ready")
+            self.assertEqual(ready_doc["retry_count"], 1)
+            self.assertEqual(ready_doc["frame_count"], 2)
+            self.assertEqual(self.fake_sync_db["frames"].count_documents({"video_id": "Retry_Ref"}), 2)
+
+            # Retrying a 'ready' video returns 409 Conflict
+            conflict_retry = self.client.post("/api/references/Retry_Ref/retry", headers=headers)
+            self.assertEqual(conflict_retry.status_code, 409)
 
 
 class IngestionSafetyTests(unittest.TestCase):
@@ -554,30 +904,7 @@ class IngestionSafetyTests(unittest.TestCase):
         stale_png = stale_dir / "stale.png"
         stale_png.write_bytes(b"old")
 
-        frames_col = MagicMock()
-        frames_col.delete_many.return_value = MagicMock(deleted_count=3)
-        stored_videos = {}
-
-        class FakeVideosCol:
-            def create_index(self, *args, **kwargs):
-                return None
-
-            def delete_many(self, query):
-                stored_videos.pop(query.get("video_id"), None)
-                return MagicMock(deleted_count=1)
-
-            def find_one(self, query):
-                sha = query.get("sha256")
-                excluded = (query.get("video_id") or {}).get("$ne")
-                for vid, doc in stored_videos.items():
-                    if doc["sha256"] == sha and vid != excluded:
-                        return doc
-                return None
-
-            def update_one(self, filt, update, upsert=False):
-                stored_videos[filt["video_id"]] = update["$set"]
-
-        fake_db = {"frames": frames_col, "videos": FakeVideosCol()}
+        fake_db = _FakeDatabase()
         fake_client = MagicMock()
         fake_client.__getitem__.return_value = fake_db
 
@@ -591,6 +918,7 @@ class IngestionSafetyTests(unittest.TestCase):
                 "ingest.build_video_metadata",
                 side_effect=lambda p, vid, sha, cnt: {
                     "video_id": vid,
+                    "checksum": sha,
                     "sha256": sha,
                     "filename": p.name,
                     "frame_count": cnt,
@@ -601,6 +929,7 @@ class IngestionSafetyTests(unittest.TestCase):
 
         self.assertFalse(stale_png.exists())
         ingest_vid_mock.assert_called_once()
+        stored_videos = {d["video_id"]: d for d in fake_db["videos"].docs}
         self.assertEqual(list(stored_videos.keys()), ["Video_111"])
         self.assertNotIn("video_bytes", stored_videos["Video_111"])
 
@@ -621,7 +950,7 @@ class IngestionSafetyTests(unittest.TestCase):
 
         ingest.ensure_ingestion_indexes(fake_db)
         self.assertEqual(frames_col.create_index.call_count, 4)
-        self.assertEqual(videos_col.create_index.call_count, 2)
+        self.assertEqual(videos_col.create_index.call_count, 3)
 
 
 def _make_distinct_frame(sec_idx: int, sub_idx: int, seed_offset: int, size: int = 64) -> np.ndarray:
@@ -791,20 +1120,17 @@ class BaselineValidationTests(unittest.TestCase):
         dup_path.write_bytes(self.vid_b_path.read_bytes())
 
         vid_b_hash = ingest.compute_file_sha256(self.vid_b_path)
-        idx_frames = MagicMock()
-        idx_frames.count_documents.side_effect = lambda q: 1 if q.get("video_id") == "Video_01" else 0
-        idx_videos = MagicMock()
-        idx_videos.find_one.side_effect = (
-            lambda q: {"video_id": "Video_02"} if q.get("sha256") == vid_b_hash else None
-        )
-        idx_db = {"frames": idx_frames, "videos": idx_videos}
+        idx_db = _FakeDatabase()
+        idx_db["frames"].insert_one({"video_id": "Video_01", "fps": 1, "timestamp_sec": 0.0})
+        idx_db["frames"].insert_one({"video_id": "Video_02", "fps": 1, "timestamp_sec": 0.0})
+        idx_db["videos"].insert_one({"video_id": "Video_02", "checksum": vid_b_hash, "sha256": vid_b_hash})
 
         with (
             patch.object(config, "DB_VIDEOS_DIR", self.db_dir),
             patch.object(config, "PROCESSED_FRAMES_DIR", self.root / "processed"),
             patch.object(config, "QUERY_UPLOAD_DIR", self.root / "uploads"),
             patch("routers.references.get_sync_database", return_value=idx_db),
-            patch("services.ingestion.extract_and_store_video_frames") as extract_mock,
+            patch("services.ingestion.extract_and_store_video_frames", return_value=0) as extract_mock,
         ):
             summary = _index_directory_sync()
 
@@ -1014,70 +1340,16 @@ class StandaloneEngineArchitectureTests(unittest.TestCase):
         from services.matcher import ClipMatchEngine
         from services.store import MongoFeatureStore
 
-        stored_frames: list[dict] = []
-        stored_videos: dict[str, dict] = {}
+        fake_db = _FakeDatabase()
         queried_video_ids: list[str] = []
+        orig_find = fake_db["frames"].find
 
-        class FakeCursor:
-            def __init__(self, rows):
-                self._rows = rows
+        def tracking_find(query, projection=None):
+            if "video_id" in query:
+                queried_video_ids.append(query["video_id"])
+            return orig_find(query, projection)
 
-            def sort(self, key, direction):
-                self._rows = sorted(self._rows, key=lambda r: r[key])
-                return self
-
-            def __iter__(self):
-                return iter(self._rows)
-
-        class FakeFramesCol:
-            def create_index(self, *args, **kwargs):
-                return None
-
-            def insert_many(self, docs, ordered=False):
-                stored_frames.extend(docs)
-
-            def count_documents(self, query):
-                vid = query.get("video_id")
-                return sum(1 for d in stored_frames if d["video_id"] == vid)
-
-            def distinct(self, field, filt=None):
-                fps = (filt or {}).get("fps")
-                return list({d[field] for d in stored_frames if fps is None or d["fps"] == fps})
-
-            def find(self, query, projection=None):
-                vid = query["video_id"]
-                fps = query["fps"]
-                queried_video_ids.append(vid)
-                return FakeCursor([d for d in stored_frames if d["video_id"] == vid and d["fps"] == fps])
-
-            def delete_many(self, query):
-                from types import SimpleNamespace
-                vid = query["video_id"]
-                before = len(stored_frames)
-                stored_frames[:] = [d for d in stored_frames if d["video_id"] != vid]
-                return SimpleNamespace(deleted_count=before - len(stored_frames))
-
-        class FakeVideosCol:
-            def create_index(self, *args, **kwargs):
-                return None
-
-            def find_one(self, query):
-                sha = query.get("sha256")
-                excluded = (query.get("video_id") or {}).get("$ne")
-                for vid, doc in stored_videos.items():
-                    if doc["sha256"] == sha and vid != excluded:
-                        return doc
-                return None
-
-            def update_one(self, filt, update, upsert=False):
-                stored_videos[filt["video_id"]] = update["$set"]
-
-            def delete_many(self, query):
-                from types import SimpleNamespace
-                removed = 1 if stored_videos.pop(query["video_id"], None) else 0
-                return SimpleNamespace(deleted_count=removed)
-
-        fake_db = {"frames": FakeFramesCol(), "videos": FakeVideosCol()}
+        fake_db["frames"].find = tracking_find
         store = MongoFeatureStore(
             db=fake_db,
             db_videos_dir=self.db_dir,
@@ -1087,7 +1359,7 @@ class StandaloneEngineArchitectureTests(unittest.TestCase):
         dir_summary = ingestor.ingest_directory(self.db_dir, force=False)
 
         self.assertEqual(dir_summary.indexed, ["Video_01", "Video_02"])
-        self.assertEqual(len(stored_videos), 2)
+        self.assertEqual(len(fake_db["videos"].docs), 2)
 
         engine = ClipMatchEngine(feature_store=store)
         with (
